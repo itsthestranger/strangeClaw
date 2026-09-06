@@ -72,6 +72,14 @@ Free-form prose is not a valid execution decision. Completion is a structured
 `agent_done` action. Runtime safety exits still exist for iteration limits,
 transport shutdown, and sandbox failures.
 
+`approval_mode: review` pauses the loop exactly once, between planning and step
+1 of the first execution turn, so the user can accept the plan or send it back
+to be replanned. That is all it does: it gates no tool call, no file write, and
+no outbound request, it runs inside the sandbox alongside the agent, and it is
+not consulted again after the plan is accepted. It is a workflow affordance, not
+an enforcement boundary — enforcement is host-side, in the request broker (see
+[Credential Boundaries](#credential-boundaries)).
+
 ## Execution Modes
 
 `yolo` mode runs directly on the host. It is intended for trusted local
@@ -170,9 +178,16 @@ foundation for them.
 - Subset-only permissions: a child may use only a subset of the parent's enabled
   tools, can never gain a tool, integration, or credential the parent lacks, and
   cannot spawn its own children (no recursion in this release).
+- Inherited settings, never widened: a child inherits the parent's
+  `approval_mode` and can never be more permissive than its parent. The mode is
+  taken from the parent's own task, not from the `spawn_subagent` arguments, so
+  the model cannot pick a laxer mode for a child than it is running under
+  itself.
 - Non-interactive: a child cannot ask the user anything. If it lacks
   information it finishes and reports the gap in its reply; the parent decides
-  what to do next.
+  what to do next. A child that inherits `review` publishes its plan into its
+  own private event stream and proceeds; it never waits for a reply that, by
+  construction, nobody can send.
 - Isolated output: each child writes to `/output/subagents/<child_id>/`. The
   parent receives the child's report and file metadata as a single observation,
   and the child's internal events never reach adapters.

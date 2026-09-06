@@ -84,11 +84,18 @@ class SubagentRunner:
             subagent_runner=None,
         )
 
+        # A child inherits the parent's mode and can never be more permissive
+        # than its parent: the mode comes from the parent Agent's own task event,
+        # never from the model-authored `spawn_subagent` args. A missing value
+        # falls back to the stricter `review` rather than the laxer setting.
+        # Children stay non-interactive (`clarify_enabled=False`), so a `review`
+        # child publishes its plan and proceeds instead of waiting for a human
+        # who is not there (see `Agent._planning_phase`).
         task_event = {
             "type": "task",
             "text": self._compose_goal(request),
             "session_id": self._child_session_id(child_id),
-            "approval_mode": "auto",
+            "approval_mode": str(request.get("approval_mode") or "review"),
         }
 
         started = time.monotonic()

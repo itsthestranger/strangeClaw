@@ -3,6 +3,15 @@
 strangeClaw loads config from `~/.strangeclaw/config.yaml`, falling back to
 `config.example.yaml` when local config is absent.
 
+## Top-Level Keys
+
+- `mode`: `yolo` or `fire`; see [Architecture](architecture.md#execution-modes).
+- `adapters.enabled`: which user-facing channels run, e.g. `[cli]`.
+- `approval_mode`: `auto` or `review`. `review` pauses once, after planning, for
+  the user to accept the plan or send it back to be replanned. It is a workflow
+  affordance only — it gates no tool call and no external effect, and it runs
+  inside the sandbox. Enforcement lives host-side in the request broker.
+
 ## LLMs
 
 Configure the model under `llm`:
@@ -218,7 +227,8 @@ Fields:
   journal (`none`, `summary`, or `full`); all modes are bounded.
 
 Children run sequentially in the same sandbox/session as the parent, with a
-subset of the parent's tools, and cannot ask the user. In this release
+subset of the parent's tools, inherit the parent's `approval_mode`, and cannot
+ask the user. In this release
 subagents help with context economy and focus, not speed. See
 [Architecture](architecture.md#subagents) for the runtime model and guidance.
 

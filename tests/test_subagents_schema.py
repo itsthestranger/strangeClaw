@@ -93,9 +93,12 @@ def _parse_wrapped(stdout: str) -> dict[str, Any]:
     return parsed
 
 
-def _dispatch_spawn(agent: Agent, args: dict[str, Any]) -> dict[str, Any]:
+def _dispatch_spawn(
+    agent: Agent, args: dict[str, Any], *, approval_mode: str = "auto"
+) -> dict[str, Any]:
     outcome = agent._handle_spawn_subagent(
         decision=ToolCall(tool="spawn_subagent", args=args),
+        approval_mode=approval_mode,
         current_plan={"goal": "g", "steps": [], "referenced_skills": []},
     )
     observation = outcome["observation"]

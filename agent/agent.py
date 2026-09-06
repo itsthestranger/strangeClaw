@@ -205,7 +205,14 @@ class AgentTransport(Protocol):
 
 
 class SubagentRunnerProtocol(Protocol):
-    """Runner contract used by Agent to execute one child agent synchronously."""
+    """Runner contract used by Agent to execute one child agent synchronously.
+
+    ``request`` is built entirely by :meth:`Agent._build_subagent_request` from
+    validated fields. Alongside the model-authored fields (``task``, ``context``,
+    ``expected_output``, ``allowed_tools``, ``referenced_skills``,
+    ``max_iterations``, ``timeout_seconds``) it carries ``approval_mode``, which
+    the parent takes from its own task event and the model cannot influence.
+    """
 
     def run(self, request: dict[str, Any]) -> dict[str, Any]: ...
 
@@ -525,7 +532,13 @@ class Agent:
                 continue
             self._send({"type": "message", "role": "plan", "content": plan})
 
-            if approval_mode != "review":
+            # `review` pauses once, here, so a human can accept or redirect the
+            # plan. It is a UX affordance: it gates no tool call and no external
+            # effect. It therefore only applies where a human can answer — a
+            # non-interactive agent (a subagent: clarify_enabled=False) has
+            # nobody to reply, so it proceeds on the plan it just published
+            # rather than blocking forever on a reply that cannot arrive.
+            if approval_mode != "review" or not self._clarify_enabled:
                 return plan
 
             reply = self._wait_for_user_reply()
@@ -697,7 +710,11 @@ class Agent:
         history: list[dict[str, Any]],
     ) -> dict[str, Any]:
         if decision.tool == _SPAWN_SUBAGENT_TOOL_NAME:
-            return self._handle_spawn_subagent(decision=decision, current_plan=current_plan)
+            return self._handle_spawn_subagent(
+                decision=decision,
+                approval_mode=approval_mode,
+                current_plan=current_plan,
+            )
 
         if decision.tool in _CONTROL_TOOL_NAMES:
             return self._handle_control_decision(
@@ -884,6 +901,7 @@ class Agent:
         self,
         *,
         decision: ToolCall,
+        approval_mode: str,
         current_plan: Any,
     ) -> dict[str, Any]:
         args = decision.args if isinstance(decision.args, dict) else {}
@@ -901,7 +919,7 @@ class Agent:
                 plan=current_plan,
             )
 
-        request, error = self._build_subagent_request(args)
+        request, error = self._build_subagent_request(args, approval_mode=approval_mode)
         if request is None:
             return self._emit_subagent_observation(
                 args=args,
@@ -981,7 +999,16 @@ class Agent:
     def _build_subagent_request(
         self,
         args: dict[str, Any],
+        *,
+        approval_mode: str,
     ) -> tuple[dict[str, Any] | None, str | None]:
+        """Build the runner request from validated args plus inherited settings.
+
+        ``approval_mode`` is the parent's own mode, taken from the task event and
+        threaded down by the caller. It is deliberately not read out of ``args``:
+        `spawn_subagent`'s model-facing schema has no such field, so the model
+        cannot choose a child's mode.
+        """
         task = args.get("task")
         if not isinstance(task, str) or not task.strip():
             return None, "spawn_subagent requires args.task as a non-empty string."
@@ -1039,6 +1066,7 @@ class Agent:
             "referenced_skills": referenced_skills,
             "max_iterations": max_iterations,
             "timeout_seconds": timeout_seconds,
+            "approval_mode": approval_mode,
         }, None
 
     def _validate_subagent_allowed_tools(

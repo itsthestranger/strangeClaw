@@ -1,6 +1,11 @@
 mode: fire                        # yolo | fire
 adapters:
   enabled: [cli]                 # e.g. [cli], [telegram], or [cli, telegram]
+# Plan review before execution: `review` pauses once, after planning, so you can
+# accept the plan or send it back. UX only — not a consequence gate: it gates no
+# tool call and no external effect, and it runs inside the sandbox. Enforcement
+# is host-side, in the request broker; per-effect broker approvals are where a
+# real consent gate will live.
 approval_mode: review            # auto | review
 
 llm:
