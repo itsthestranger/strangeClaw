@@ -61,3 +61,8 @@ check_untyped_defs = true
 [[tool.mypy.overrides]]
 module = ["requests", "responses"]
 ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+markers = [
+  "live: opt-in test that requires real credentials/network access; skipped unless STRANGECLAW_LIVE_TESTS=1",
+]

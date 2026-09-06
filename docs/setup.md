@@ -51,6 +51,13 @@ Resume a saved Yolo session:
 .venv/bin/python -m main --resume <session_id>
 ```
 
+## Running the Tests
+
+Run `./test.sh` from the repository root to run the test suite. It runs
+pytest under a hand-enumerated, keyless environment so tests cannot pick up
+live credentials or state from the real `~/.strangeclaw`; pass extra
+arguments through to pytest as usual (e.g. `./test.sh -q tests/test_config.py`).
+
 ## Fire Mode
 
 Fire mode needs host prerequisites, Firecracker kernel/rootfs assets, and a
