@@ -21,28 +21,7 @@ from agent.llm_types import LLMResponse, ToolCall
 from agent.tools import Tools
 from coordinator import Coordinator
 from sandbox.yolo import YoloSandbox
-
-
-class ScriptedLLM:
-    """Deterministic LLM fixture for integration tests."""
-
-    def __init__(self, responses: list[LLMResponse]) -> None:
-        self._responses = responses
-        self.calls: list[dict[str, Any]] = []
-
-    def complete(
-        self,
-        messages: list[dict[str, Any]],
-        action_schema: dict[str, Any] | list[dict[str, Any]] | None = None,
-    ) -> LLMResponse:
-        self.calls.append({"messages": messages, "action_schema": action_schema})
-        if not self._responses:
-            raise AssertionError("ScriptedLLM exhausted responses.")
-        return self._responses.pop(0)
-
-    def count_tokens(self, messages: list[dict[str, Any]]) -> int:
-        del messages
-        return 1
+from tests.fakes import ScriptedLLM
 
 
 def _skills_root() -> Path:

@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import shlex
 import threading
-import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -17,30 +16,10 @@ from agent.agent import Agent
 from agent.llm_types import LLMResponse, ToolCall
 from agent.subagents import SubagentRunner
 from agent.transport import InProcessTransport
+from tests.fakes import ScriptedLLM
 
-
-class _ScriptedLLM:
-    """Deterministic fake LLM shared by parent and child in a test."""
-
-    def __init__(self, responses: list[LLMResponse], *, sleep_first: float = 0.0) -> None:
-        self._responses = responses
-        self._sleep_first = sleep_first
-        self.calls = 0
-
-    def complete(
-        self,
-        messages: list[dict[str, Any]],
-        action_schema: dict[str, Any] | list[dict[str, Any]] | None = None,
-    ) -> LLMResponse:
-        if self.calls == 0 and self._sleep_first:
-            time.sleep(self._sleep_first)
-        self.calls += 1
-        if not self._responses:
-            raise AssertionError("ScriptedLLM exhausted responses.")
-        return self._responses.pop(0)
-
-    def count_tokens(self, messages: list[dict[str, Any]]) -> int:
-        return 1
+# Kept as an alias so this module's existing call sites stay untouched.
+_ScriptedLLM = ScriptedLLM
 
 
 def _skills_root() -> Path:

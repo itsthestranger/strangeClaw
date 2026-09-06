@@ -8,7 +8,6 @@ import re
 import shlex
 import threading
 from collections import deque
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -24,36 +23,7 @@ from agent.protocol import decode_event, encode_event, validate_event
 from agent.transport import DEFAULT_MAX_FRAME_BYTES, InProcessTransport
 from sandbox.host_services import HostServiceServer
 from sandbox.llm_service import LLMService
-
-
-class ScriptedLLM:
-    """Deterministic fake LLM for agent-loop tests."""
-
-    def __init__(
-        self,
-        responses: list[LLMResponse],
-        *,
-        count_tokens_func: Callable[[list[dict[str, Any]]], int] | None = None,
-    ) -> None:
-        self._responses = responses
-        self.calls: list[dict[str, Any]] = []
-        self._count_tokens_func = count_tokens_func
-
-    def complete(
-        self,
-        messages: list[dict[str, Any]],
-        action_schema: dict[str, Any] | list[dict[str, Any]] | None = None,
-    ) -> LLMResponse:
-        self.calls.append({"messages": messages, "action_schema": action_schema})
-        if not self._responses:
-            raise AssertionError("ScriptedLLM exhausted responses.")
-        return self._responses.pop(0)
-
-    def count_tokens(self, messages: list[dict[str, Any]]) -> int:
-        if self._count_tokens_func is not None:
-            return int(self._count_tokens_func(messages))
-        del messages
-        return 1
+from tests.fakes import ScriptedLLM
 
 
 def _skills_root() -> Path:

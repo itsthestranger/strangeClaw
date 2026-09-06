@@ -14,7 +14,6 @@ import queue
 import shlex
 import socket
 import threading
-import time
 import uuid
 from pathlib import Path
 from typing import Any
@@ -34,37 +33,7 @@ from sandbox.broker import RequestBroker
 from sandbox.host_services import HostServiceServer
 from sandbox.llm_service import LLMService
 from sandbox.yolo import YoloSandbox
-
-
-class ScriptedLLM:
-    """Deterministic LLM shared by parent and child, in call order."""
-
-    def __init__(
-        self,
-        responses_list: list[LLMResponse],
-        *,
-        slow_call_index: int | None = None,
-        slow_seconds: float = 0.0,
-    ) -> None:
-        self._responses = responses_list
-        self.calls = 0
-        self._slow_call_index = slow_call_index
-        self._slow_seconds = slow_seconds
-
-    def complete(
-        self,
-        messages: list[dict[str, Any]],
-        action_schema: dict[str, Any] | list[dict[str, Any]] | None = None,
-    ) -> LLMResponse:
-        if self._slow_call_index is not None and self.calls == self._slow_call_index:
-            time.sleep(self._slow_seconds)
-        self.calls += 1
-        if not self._responses:
-            raise AssertionError("ScriptedLLM exhausted responses.")
-        return self._responses.pop(0)
-
-    def count_tokens(self, messages: list[dict[str, Any]]) -> int:
-        return 1
+from tests.fakes import ScriptedLLM
 
 
 def _skills_root() -> Path:

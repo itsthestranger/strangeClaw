@@ -10,26 +10,17 @@ import pytest
 from agent.broker_client import HostServiceError
 from agent.llm_types import ToolCall
 from agent.tools import SHELL_ENV_ALLOWLIST, Tools
+from tests.fakes import FakeBrokerClient
 
 
-class _RecordingBroker:
-    def __init__(self, result: dict[str, Any]) -> None:
-        self.result = result
-        self.calls: list[tuple[str, dict[str, Any]]] = []
-
-    def call(self, service: str, payload: dict[str, Any]) -> dict[str, Any]:
-        self.calls.append((service, payload))
-        return dict(self.result)
+def _recording_broker(result: dict[str, Any]) -> FakeBrokerClient:
+    """Broker fake answering every ``broker`` call with ``result``."""
+    return FakeBrokerClient({"broker": result})
 
 
-class _RaisingBroker:
-    def __init__(self, message: str) -> None:
-        self.message = message
-
-    def call(self, service: str, payload: dict[str, Any]) -> dict[str, Any]:
-        del service
-        del payload
-        raise HostServiceError(self.message)
+def _raising_broker(message: str) -> FakeBrokerClient:
+    """Broker fake failing every ``broker`` call with ``message``."""
+    return FakeBrokerClient({"broker": HostServiceError(message)})
 
 
 def test_tools_shell_execute_success() -> None:
@@ -153,7 +144,7 @@ def test_shell_env_ignores_malformed_passthrough_config(
 
 
 def test_tools_web_search_calls_broker_with_expected_payload() -> None:
-    broker = _RecordingBroker(
+    broker = _recording_broker(
         {"success": True, "results": [{"title": "A", "url": "u", "snippet": "s"}]}
     )
     tools = Tools(config={"web_search": {"max_results": 7}}, broker=broker)  # type: ignore[arg-type]
@@ -177,7 +168,7 @@ def test_tools_web_search_calls_broker_with_expected_payload() -> None:
 
 
 def test_tools_web_search_broker_denial_returns_wrapped_error_payload() -> None:
-    broker = _RecordingBroker({"success": False, "error": "policy_denied", "reason": "nope"})
+    broker = _recording_broker({"success": False, "error": "policy_denied", "reason": "nope"})
     tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
 
     result = tools.execute(ToolCall(tool="web_search", args={"query": "llm"}))
@@ -189,7 +180,7 @@ def test_tools_web_search_broker_denial_returns_wrapped_error_payload() -> None:
 
 
 def test_tools_web_search_handles_host_service_error() -> None:
-    tools = Tools(config={}, broker=_RaisingBroker("broker down"))  # type: ignore[arg-type]
+    tools = Tools(config={}, broker=_raising_broker("broker down"))  # type: ignore[arg-type]
 
     result = tools.execute(ToolCall(tool="web_search", args={"query": "llm"}))
 
@@ -199,7 +190,7 @@ def test_tools_web_search_handles_host_service_error() -> None:
 
 
 def test_tools_web_search_rejects_missing_success_envelope() -> None:
-    broker = _RecordingBroker({"results": [{"title": "A", "url": "u", "snippet": "s"}]})
+    broker = _recording_broker({"results": [{"title": "A", "url": "u", "snippet": "s"}]})
     tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
 
     result = tools.execute(ToolCall(tool="web_search", args={"query": "llm"}))
@@ -210,7 +201,7 @@ def test_tools_web_search_rejects_missing_success_envelope() -> None:
 
 
 def test_tools_web_fetch_calls_broker_with_expected_payload() -> None:
-    broker = _RecordingBroker(
+    broker = _recording_broker(
         {
             "success": True,
             "status_code": 200,
@@ -232,7 +223,7 @@ def test_tools_web_fetch_calls_broker_with_expected_payload() -> None:
 
 
 def test_tools_web_fetch_handles_host_service_error() -> None:
-    tools = Tools(config={}, broker=_RaisingBroker("timeout"))  # type: ignore[arg-type]
+    tools = Tools(config={}, broker=_raising_broker("timeout"))  # type: ignore[arg-type]
 
     result = tools.execute(ToolCall(tool="web_fetch", args={"url": "https://example.com"}))
 
@@ -242,7 +233,7 @@ def test_tools_web_fetch_handles_host_service_error() -> None:
 
 
 def test_tools_web_fetch_rejects_missing_success_envelope() -> None:
-    broker = _RecordingBroker({"status_code": 200, "body": "hello"})
+    broker = _recording_broker({"status_code": 200, "body": "hello"})
     tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
 
     result = tools.execute(ToolCall(tool="web_fetch", args={"url": "https://example.com"}))
@@ -263,7 +254,7 @@ def test_tools_http_request_schema_includes_integration_description() -> None:
 
 
 def test_tools_http_request_calls_broker_with_expected_payload() -> None:
-    broker = _RecordingBroker(
+    broker = _recording_broker(
         {
             "success": True,
             "status_code": 201,
@@ -308,7 +299,7 @@ def test_tools_http_request_calls_broker_with_expected_payload() -> None:
 
 
 def test_tools_http_request_broker_denial_returns_wrapped_payload() -> None:
-    broker = _RecordingBroker(
+    broker = _recording_broker(
         {
             "success": False,
             "error": "policy_denied",
@@ -333,7 +324,7 @@ def test_tools_http_request_broker_denial_returns_wrapped_payload() -> None:
 
 
 def test_tools_web_search_output_uses_single_data_wrapper() -> None:
-    broker = _RecordingBroker({"success": True, "results": []})
+    broker = _recording_broker({"success": True, "results": []})
     tools = Tools(config={"web_search": {"max_results": 10}}, broker=broker)  # type: ignore[arg-type]
 
     result = tools.execute(ToolCall(tool="web_search", args={"query": "test"}))
@@ -343,7 +334,7 @@ def test_tools_web_search_output_uses_single_data_wrapper() -> None:
 
 
 def test_tools_web_fetch_output_uses_single_data_wrapper() -> None:
-    broker = _RecordingBroker(
+    broker = _recording_broker(
         {
             "success": True,
             "status_code": 200,
@@ -361,7 +352,7 @@ def test_tools_web_fetch_output_uses_single_data_wrapper() -> None:
 
 
 def test_tools_http_request_body_preserves_raw_broker_value() -> None:
-    broker = _RecordingBroker(
+    broker = _recording_broker(
         {
             "success": True,
             "status_code": 200,
@@ -402,7 +393,7 @@ def test_tools_http_request_invalid_method_rejected() -> None:
 
 
 def test_tools_http_request_handles_host_service_error() -> None:
-    tools = Tools(config={}, broker=_RaisingBroker("offline"))  # type: ignore[arg-type]
+    tools = Tools(config={}, broker=_raising_broker("offline"))  # type: ignore[arg-type]
 
     result = tools.execute(
         ToolCall(
@@ -417,7 +408,9 @@ def test_tools_http_request_handles_host_service_error() -> None:
 
 
 def test_tools_http_request_rejects_missing_success_envelope() -> None:
-    broker = _RecordingBroker({"status_code": 200, "body": "ok", "headers": {}, "truncated": False})
+    broker = _recording_broker(
+        {"status_code": 200, "body": "ok", "headers": {}, "truncated": False}
+    )
     tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
 
     result = tools.execute(
