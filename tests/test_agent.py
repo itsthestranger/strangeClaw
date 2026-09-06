@@ -188,7 +188,6 @@ def test_agent_loads_config_file_when_llm_runtime_is_supplied(
                 "context": {
                     "token_budget": 4000,
                     "summary_threshold": 10,
-                    "max_output_chars": 8000,
                 },
             }
         ),

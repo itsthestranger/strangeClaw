@@ -254,7 +254,7 @@ def test_configure_microvm_preboot_calls_put_in_required_sequence(tmp_path: Path
             "skills": {"directory": "./skills", "max_file_chars": 20000},
             "approval_mode": "review",
             "max_iterations": 50,
-            "context": {"token_budget": 4000, "summary_threshold": 10, "max_output_chars": 8000},
+            "context": {"token_budget": 4000, "summary_threshold": 10},
             "host_services": {"llm_timeout_seconds": 120},
         },
     )
@@ -2255,7 +2255,7 @@ def _agent_config(
         "skills": {"directory": "./skills", "max_file_chars": 20000},
         "approval_mode": "review",
         "max_iterations": 50,
-        "context": {"token_budget": 4000, "summary_threshold": 10, "max_output_chars": 8000},
+        "context": {"token_budget": 4000, "summary_threshold": 10},
         "host_services": {
             "llm_timeout_seconds": 120,
             "llm_max_request_bytes": 2 * 1024 * 1024,

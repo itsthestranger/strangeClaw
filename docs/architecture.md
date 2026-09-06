@@ -139,7 +139,20 @@ The `shell` tool builds its child environment from an explicit allowlist
 (`PATH`, `HOME`, `LANG`, `TERM`, `TZ`, plus `shell.env_passthrough`) instead of
 inheriting the agent process environment, so that property does not depend on
 which sandbox the tool happens to run in. In Fire mode the guest environment is
-already built from scratch by guest init, so this changes nothing there.
+already built from scratch by guest init, so this changes nothing there. A call
+may add its own variables with `env` and choose its own working directory with
+`workdir`; the added names are filtered by the `shell.env_denylist` globs, so the
+allowlist governs what is inherited and the denylist governs what the model may
+add.
+
+`shell` output is capped at `shell.max_output_chars` (per call, overridable up to
+a hard ceiling), keeping the head *and* the tail of each stream — errors live at
+the end. When a stream is cut, the truncated text carries a notice saying what
+was omitted and naming a retrieval command, and the full stream is written to
+`<output_dir>/.logs/<task>-<n>.{out,err}` inside the sandbox, referenced by
+`full_stdout_path`/`full_stderr_path` on the observation. Those spill files are
+scratch: cleared at task start and on stop, and excluded from the `done.files`
+export so a multi-megabyte log never leaves the sandbox as a deliverable.
 
 `web_fetch` is intentionally a pass-through tool: the broker returns
 `status_code`, `headers`, decoded UTF-8 `body`, and `truncated`. The host does

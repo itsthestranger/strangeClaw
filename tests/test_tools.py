@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 import pytest
@@ -52,15 +53,290 @@ def test_tools_execute_rejects_disabled_tool() -> None:
     assert result.stderr == "tool shell is not enabled."
 
 
-def test_tools_shell_output_truncates_long_text() -> None:
-    tools = Tools(config={})
+def test_tools_shell_output_truncates_long_text(tmp_path: Path) -> None:
+    tools = Tools(config={}, output_dir=str(tmp_path))
     command = "python - <<'PY'\nprint('a' * 9005)\nPY"
 
     result = tools.execute(ToolCall(tool="shell", args={"command": command}))
 
     assert result.exit_code == 0
-    assert "...[truncated" in result.stdout
+    assert "[Showing first" in result.stdout
+    assert "omitted." in result.stdout
     assert len(result.stdout) < 9005
+
+
+def test_tools_shell_output_spills_full_stream(tmp_path: Path) -> None:
+    tools = Tools(config={}, output_dir=str(tmp_path))
+    tools.reset_task_state("session-abc")
+    command = "python - <<'PY'\nprint('a' * 9005)\nPY"
+
+    result = tools.execute(ToolCall(tool="shell", args={"command": command}))
+
+    assert result.full_stdout_path == str(tmp_path / ".logs" / "session-abc-1.out")
+    assert result.full_stderr_path is None
+    spill = Path(result.full_stdout_path)
+    assert spill.read_text(encoding="utf-8") == "a" * 9005 + "\n"
+    # The notice names the file the model can read the rest from.
+    assert result.full_stdout_path in result.stdout
+    assert (tmp_path / ".logs").stat().st_mode & 0o777 == 0o700
+
+
+def test_tools_shell_short_output_is_not_spilled(tmp_path: Path) -> None:
+    tools = Tools(config={}, output_dir=str(tmp_path))
+
+    result = tools.execute(ToolCall(tool="shell", args={"command": "printf hello"}))
+
+    assert result.stdout == "hello"
+    assert result.full_stdout_path is None
+    assert not (tmp_path / ".logs").exists()
+
+
+def test_tools_shell_honours_configured_max_output_chars(tmp_path: Path) -> None:
+    tools = Tools(config={"shell": {"max_output_chars": 40}}, output_dir=str(tmp_path))
+
+    result = tools.execute(
+        ToolCall(tool="shell", args={"command": "python -c \"print('b' * 500)\""})
+    )
+
+    assert result.exit_code == 0
+    assert "[Showing first 20 and last 20 of 501 chars; 461 omitted." in result.stdout
+
+
+def test_tools_shell_per_call_max_output_chars_overrides_config(tmp_path: Path) -> None:
+    tools = Tools(config={"shell": {"max_output_chars": 40}}, output_dir=str(tmp_path))
+
+    result = tools.execute(
+        ToolCall(
+            tool="shell",
+            args={"command": "python -c \"print('b' * 500)\"", "max_output_chars": 600},
+        )
+    )
+
+    assert result.stdout == "b" * 500 + "\n"
+    assert result.full_stdout_path is None
+
+
+def test_tools_shell_clamps_oversized_max_output_chars(tmp_path: Path) -> None:
+    tools = Tools(config={}, output_dir=str(tmp_path))
+
+    result = tools.execute(
+        ToolCall(
+            tool="shell",
+            args={"command": "printf hi", "max_output_chars": 10_000_000},
+        )
+    )
+
+    assert result.exit_code == 0
+    assert result.stdout == "hi"
+    assert "clamped to 100000" in result.stderr
+
+
+def test_tools_shell_rejects_non_integer_max_output_chars(tmp_path: Path) -> None:
+    tools = Tools(config={}, output_dir=str(tmp_path))
+
+    result = tools.execute(
+        ToolCall(tool="shell", args={"command": "printf hi", "max_output_chars": "big"})
+    )
+
+    assert result.exit_code == 1
+    assert "shell.max_output_chars must be an integer" in result.stderr
+
+
+def test_tools_reset_task_state_clears_spill_directory(tmp_path: Path) -> None:
+    tools = Tools(config={"shell": {"max_output_chars": 20}}, output_dir=str(tmp_path))
+    tools.reset_task_state("first")
+    tools.execute(ToolCall(tool="shell", args={"command": "python -c \"print('c' * 400)\""}))
+    spill_dir = tmp_path / ".logs"
+    assert list(spill_dir.iterdir())
+
+    tools.reset_task_state("second")
+
+    assert list(spill_dir.iterdir()) == []
+
+
+def test_tools_reset_task_state_leaves_symlinks_undereferenced(tmp_path: Path) -> None:
+    spill_dir = tmp_path / ".logs"
+    spill_dir.mkdir()
+    target = tmp_path / "keep-me.txt"
+    target.write_text("precious", encoding="utf-8")
+    (spill_dir / "link").symlink_to(target)
+    tools = Tools(config={}, output_dir=str(tmp_path))
+
+    tools.reset_task_state("task")
+
+    assert not (spill_dir / "link").exists()
+    assert target.read_text(encoding="utf-8") == "precious"
+
+
+def test_tools_shell_workdir_sets_cwd(tmp_path: Path) -> None:
+    workdir = tmp_path / "work"
+    workdir.mkdir()
+    tools = Tools(config={}, output_dir=str(tmp_path))
+
+    result = tools.execute(
+        ToolCall(tool="shell", args={"command": "pwd", "workdir": str(workdir)})
+    )
+
+    assert result.exit_code == 0
+    assert result.stdout.strip() == str(workdir.resolve())
+
+
+def test_tools_shell_rejects_missing_workdir(tmp_path: Path) -> None:
+    tools = Tools(config={}, output_dir=str(tmp_path))
+
+    result = tools.execute(
+        ToolCall(tool="shell", args={"command": "pwd", "workdir": str(tmp_path / "nope")})
+    )
+
+    assert result.exit_code == 1
+    assert "shell.workdir does not exist" in result.stderr
+
+
+def test_tools_shell_rejects_file_as_workdir(tmp_path: Path) -> None:
+    target = tmp_path / "file.txt"
+    target.write_text("x", encoding="utf-8")
+    tools = Tools(config={}, output_dir=str(tmp_path))
+
+    result = tools.execute(
+        ToolCall(tool="shell", args={"command": "pwd", "workdir": str(target)})
+    )
+
+    assert result.exit_code == 1
+    assert "shell.workdir is not a directory" in result.stderr
+
+
+def test_tools_shell_env_reaches_child(tmp_path: Path) -> None:
+    tools = Tools(config={}, output_dir=str(tmp_path))
+
+    result = tools.execute(
+        ToolCall(tool="shell", args={"command": 'printf "$FOO"', "env": {"FOO": "bar"}})
+    )
+
+    assert result.exit_code == 0
+    assert result.stdout == "bar"
+
+
+def test_tools_shell_env_refuses_denylisted_name(tmp_path: Path) -> None:
+    tools = Tools(config={}, output_dir=str(tmp_path))
+
+    result = tools.execute(
+        ToolCall(
+            tool="shell",
+            args={"command": "env", "env": {"AWS_SECRET_ACCESS_KEY": "x"}},
+        )
+    )
+
+    assert result.exit_code == 1
+    assert "AWS_SECRET_ACCESS_KEY" in result.stderr
+    assert "shell.env_denylist" in result.stderr
+
+
+def test_tools_shell_env_denylist_is_case_insensitive(tmp_path: Path) -> None:
+    tools = Tools(config={}, output_dir=str(tmp_path))
+
+    result = tools.execute(
+        ToolCall(tool="shell", args={"command": "env", "env": {"my_api_key": "x"}})
+    )
+
+    assert result.exit_code == 1
+    assert "'*KEY*'" in result.stderr
+
+
+def test_tools_shell_env_denylist_can_be_replaced_by_config(tmp_path: Path) -> None:
+    tools = Tools(
+        config={"shell": {"env_denylist": ["INTERNAL_*"]}}, output_dir=str(tmp_path)
+    )
+
+    allowed = tools.execute(
+        ToolCall(tool="shell", args={"command": 'printf "$MY_KEY"', "env": {"MY_KEY": "ok"}})
+    )
+    refused = tools.execute(
+        ToolCall(tool="shell", args={"command": "env", "env": {"INTERNAL_THING": "x"}})
+    )
+
+    assert allowed.stdout == "ok"
+    assert refused.exit_code == 1
+    assert "'INTERNAL_*'" in refused.stderr
+
+
+def test_tools_shell_env_denylist_falls_back_when_config_is_malformed(tmp_path: Path) -> None:
+    """A malformed denylist must not silently disable the denylist."""
+    tools = Tools(config={"shell": {"env_denylist": "AWS_*"}}, output_dir=str(tmp_path))
+
+    result = tools.execute(
+        ToolCall(tool="shell", args={"command": "env", "env": {"API_TOKEN": "x"}})
+    )
+
+    assert result.exit_code == 1
+    assert "'*TOKEN*'" in result.stderr
+
+
+def test_tools_shell_env_rejects_invalid_name(tmp_path: Path) -> None:
+    tools = Tools(config={}, output_dir=str(tmp_path))
+
+    result = tools.execute(
+        ToolCall(tool="shell", args={"command": "env", "env": {"1BAD": "x"}})
+    )
+
+    assert result.exit_code == 1
+    assert "environment variable names" in result.stderr
+
+
+def test_tools_shell_env_rejects_too_many_entries(tmp_path: Path) -> None:
+    tools = Tools(config={}, output_dir=str(tmp_path))
+    env = {f"VAR_{index}": "x" for index in range(33)}
+
+    result = tools.execute(ToolCall(tool="shell", args={"command": "env", "env": env}))
+
+    assert result.exit_code == 1
+    assert "at most 32 entries" in result.stderr
+
+
+def test_tools_shell_env_rejects_oversized_value(tmp_path: Path) -> None:
+    tools = Tools(config={}, output_dir=str(tmp_path))
+
+    result = tools.execute(
+        ToolCall(tool="shell", args={"command": "env", "env": {"BLOB": "x" * 4097}})
+    )
+
+    assert result.exit_code == 1
+    assert "exceeds 4096 bytes" in result.stderr
+
+
+def test_tools_shell_env_layers_over_the_inherited_allowlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The allowlist decides what is inherited; `env` only adds on top of it."""
+    monkeypatch.setenv("TZ", "UTC")
+    monkeypatch.setenv("FAKE_API_KEY", "sk-do-not-leak")
+    tools = Tools(config={}, output_dir=str(tmp_path))
+
+    result = tools.execute(
+        ToolCall(
+            tool="shell",
+            args={
+                "command": 'echo "tz=${TZ-unset} extra=${EXTRA-unset} leak=${FAKE_API_KEY-unset}"',
+                "env": {"EXTRA": "added"},
+            },
+        )
+    )
+
+    assert result.stdout.strip() == "tz=UTC extra=added leak=unset"
+
+
+def test_shell_schema_advertises_new_arguments() -> None:
+    schema = next(item for item in Tools(config={}).schema() if item["name"] == "shell")
+    properties = schema["parameters"]["properties"]
+
+    assert set(properties) == {
+        "command",
+        "timeout_seconds",
+        "workdir",
+        "env",
+        "max_output_chars",
+    }
+    assert schema["parameters"]["additionalProperties"] is False
+    assert properties["max_output_chars"]["maximum"] == 100000
 
 
 def test_tools_shell_does_not_leak_unallowlisted_parent_env(

@@ -2,18 +2,57 @@
 
 from __future__ import annotations
 
+import fnmatch
 import json
 import os
+import re
 import subprocess
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from agent.broker_client import BrokerClient, HostServiceError
 from agent.llm_types import ToolCall
+from agent.truncate import truncate_head_tail
 
-_OUTPUT_CHUNK_SIZE = 4000
 _DEFAULT_SHELL_TIMEOUT_SECONDS = 60.0
 _HTTP_REQUEST_ALLOWED_METHODS = {"GET", "POST", "PUT", "DELETE", "PATCH"}
+
+# Shell output budget, in characters, split evenly between head and tail. The
+# default is the operator-facing `shell.max_output_chars`; a single call may ask
+# for more with the `max_output_chars` argument, up to the hard ceiling. The
+# ceiling exists because the whole observation has to fit the model's context
+# budget: an unbounded per-call override would be a context DoS the model could
+# aim at itself.
+DEFAULT_SHELL_MAX_OUTPUT_CHARS = 8000
+_MAX_SHELL_MAX_OUTPUT_CHARS = 100000
+
+# Full, untruncated streams are spilled here (relative to the agent's output
+# directory) so the model can `grep`/`sed` what the observation had to cut. The
+# directory is excluded from the `done.files` export by prefix, so spills never
+# leave the sandbox.
+SPILL_DIR_NAME = ".logs"
+
+_ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_TASK_LABEL_UNSAFE = re.compile(r"[^A-Za-z0-9_-]+")
+_SHELL_ENV_MAX_ENTRIES = 32
+_SHELL_ENV_MAX_VALUE_BYTES = 4096
+
+# Glob patterns (matched case-insensitively against the upper-cased name) for
+# environment variables the *model* may not set on a shell child. This composes
+# with SHELL_ENV_ALLOWLIST rather than duplicating it: the allowlist decides what
+# the child *inherits* from the agent process, the denylist decides what the
+# model may *add* on top. Neither is a secret detector — this one is a naming
+# heuristic that stops the obvious "smuggle a credential-shaped variable into a
+# child process" move, and nothing more.
+DEFAULT_SHELL_ENV_DENYLIST: tuple[str, ...] = (
+    "*KEY*",
+    "*TOKEN*",
+    "*SECRET*",
+    "*PASSWORD*",
+    "AWS_*",
+    "GOOGLE_*",
+)
 
 # Environment variables the shell tool hands to the command it runs. The child
 # environment is built from this allowlist instead of being inherited, so a
@@ -49,19 +88,37 @@ def default_tool_toggles() -> dict[str, bool]:
 
 @dataclass(slots=True)
 class ToolResult:
-    """Result returned by a tool invocation."""
+    """Result returned by a tool invocation.
+
+    ``full_stdout_path``/``full_stderr_path`` name the in-sandbox spill files
+    holding the untruncated streams, and are ``None`` whenever nothing was cut
+    (and for every non-shell tool). They default to ``None`` so ``asdict`` keeps
+    producing a superset of the old three-key result dict.
+    """
 
     exit_code: int
     stdout: str
     stderr: str
+    full_stdout_path: str | None = None
+    full_stderr_path: str | None = None
 
 
 class Tools:
     """Built-in capability registry and dispatcher."""
 
-    def __init__(self, config: dict[str, Any], broker: BrokerClient | None = None) -> None:
+    def __init__(
+        self,
+        config: dict[str, Any],
+        broker: BrokerClient | None = None,
+        *,
+        output_dir: str = "/output",
+    ) -> None:
         self._config = dict(config)
         self._broker = broker
+        self._output_dir = Path(output_dir)
+        self._task_counter = 0
+        self._task_label = "task0"
+        self._shell_call_counter = 0
         raw_tools = config.get("tools")
         if isinstance(raw_tools, dict):
             enabled: set[str] = {
@@ -76,6 +133,19 @@ class Tools:
     def list_enabled(self) -> list[str]:
         """Return enabled tool names."""
         return sorted(self._enabled)
+
+    def reset_task_state(self, task_id: str | None = None) -> None:
+        """Drop per-task shell state: clear spilled output and restart numbering.
+
+        Called by the agent at task start and on stop. Spill files are scratch
+        for one task only; leaving them would let a later task read (and export)
+        output it never produced, and would let the ``<task>-<n>`` names collide.
+        """
+        self._clear_spill_dir()
+        self._task_counter += 1
+        label = _TASK_LABEL_UNSAFE.sub("-", task_id or "").strip("-")[:48]
+        self._task_label = label or f"task{self._task_counter}"
+        self._shell_call_counter = 0
 
     def schema(self) -> list[dict[str, Any]]:
         """Return tool JSON Schemas for all enabled tools."""
@@ -149,6 +219,23 @@ class Tools:
                 stderr="shell.timeout_seconds must be a positive number.",
             )
 
+        limit, clamp_notice, limit_error = self._resolve_output_limit(args)
+        if limit_error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=limit_error)
+
+        cwd, workdir_error = _resolve_workdir(args.get("workdir"))
+        if workdir_error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=workdir_error)
+
+        extra_env, env_error = self._resolve_extra_env(args.get("env"))
+        if env_error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=env_error)
+
+        # The allowlist decides what the child inherits; `env` (already filtered
+        # against the denylist) is layered on top of it.
+        env = {**self._shell_env(), **extra_env}
+        call_index = self._next_shell_call_index()
+
         try:
             completed = subprocess.run(
                 ["bash", "-lc", command],
@@ -156,26 +243,207 @@ class Tools:
                 text=True,
                 timeout=timeout_seconds,
                 check=False,
-                env=self._shell_env(),
+                env=env,
+                cwd=cwd,
             )
         except subprocess.TimeoutExpired as exc:
             stdout = exc.stdout if isinstance(exc.stdout, str) else ""
             stderr = exc.stderr if isinstance(exc.stderr, str) else ""
             timeout_message = f"Command timed out after {timeout_seconds:.1f}s."
             stderr = f"{stderr}\n{timeout_message}" if stderr else timeout_message
-            return ToolResult(
+            return self._build_shell_result(
                 exit_code=124,
-                stdout=_truncate_output(stdout),
-                stderr=_truncate_output(stderr),
+                stdout=stdout,
+                stderr=stderr,
+                limit=limit,
+                call_index=call_index,
+                clamp_notice=clamp_notice,
             )
         except OSError as exc:
             return ToolResult(exit_code=1, stdout="", stderr=f"Failed to execute shell: {exc}")
 
-        return ToolResult(
+        return self._build_shell_result(
             exit_code=completed.returncode,
-            stdout=_truncate_output(completed.stdout),
-            stderr=_truncate_output(completed.stderr),
+            stdout=completed.stdout,
+            stderr=completed.stderr,
+            limit=limit,
+            call_index=call_index,
+            clamp_notice=clamp_notice,
         )
+
+    def _build_shell_result(
+        self,
+        *,
+        exit_code: int,
+        stdout: str,
+        stderr: str,
+        limit: int,
+        call_index: int,
+        clamp_notice: str | None,
+    ) -> ToolResult:
+        """Truncate both streams, spilling whichever ones were cut."""
+        shown_stdout, stdout_path = self._prepare_stream(
+            stdout, limit=limit, call_index=call_index, suffix="out"
+        )
+        shown_stderr, stderr_path = self._prepare_stream(
+            stderr, limit=limit, call_index=call_index, suffix="err"
+        )
+        if clamp_notice is not None:
+            # Appended after truncation so the notice about the limit cannot
+            # itself be cut by that limit.
+            shown_stderr = f"{shown_stderr}\n{clamp_notice}" if shown_stderr else clamp_notice
+        return ToolResult(
+            exit_code=exit_code,
+            stdout=shown_stdout,
+            stderr=shown_stderr,
+            full_stdout_path=stdout_path,
+            full_stderr_path=stderr_path,
+        )
+
+    def _prepare_stream(
+        self,
+        text: str,
+        *,
+        limit: int,
+        call_index: int,
+        suffix: str,
+    ) -> tuple[str, str | None]:
+        """Return ``(model-facing text, spill path)`` for one captured stream.
+
+        The spill path is deterministic, so the notice can name it before the
+        file exists; the file is only written when something was actually cut.
+        If the write fails the notice is rebuilt without a path rather than
+        pointing the model at a file it cannot read.
+        """
+        candidate = self._spill_dir() / f"{self._task_label}-{call_index}.{suffix}"
+        result = truncate_head_tail(text, max_chars=limit, source_path=str(candidate))
+        if not result.truncated:
+            return result.text, None
+        if self._write_spill(candidate, text):
+            return result.text, str(candidate)
+        return truncate_head_tail(text, max_chars=limit).text, None
+
+    def _spill_dir(self) -> Path:
+        return self._output_dir / SPILL_DIR_NAME
+
+    def _write_spill(self, path: Path, content: str) -> bool:
+        spill_dir = path.parent
+        try:
+            if spill_dir.is_symlink():
+                # Refuse to write through a symlinked spill directory rather
+                # than following it somewhere unexpected.
+                return False
+            spill_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(spill_dir, 0o700)
+            path.write_text(content, encoding="utf-8")
+        except OSError:
+            return False
+        return True
+
+    def _clear_spill_dir(self) -> None:
+        spill_dir = self._spill_dir()
+        try:
+            if spill_dir.is_symlink() or not spill_dir.is_dir():
+                return
+            for entry in spill_dir.iterdir():
+                # `unlink` never follows a symlink, so a planted link is removed
+                # rather than dereferenced; directories are left alone entirely.
+                if entry.is_symlink() or entry.is_file():
+                    entry.unlink()
+        except OSError:
+            return
+
+    def _next_shell_call_index(self) -> int:
+        self._shell_call_counter += 1
+        return self._shell_call_counter
+
+    def _resolve_output_limit(
+        self, args: dict[str, Any]
+    ) -> tuple[int, str | None, str | None]:
+        """Resolve the output budget for one call: ``(limit, clamp notice, error)``."""
+        raw = args.get("max_output_chars")
+        if raw is None:
+            return self._configured_max_output_chars(), None, None
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            return (
+                0,
+                None,
+                "shell.max_output_chars must be an integer between 1 and "
+                f"{_MAX_SHELL_MAX_OUTPUT_CHARS}.",
+            )
+        if raw < 1:
+            return (
+                0,
+                None,
+                "shell.max_output_chars must be an integer between 1 and "
+                f"{_MAX_SHELL_MAX_OUTPUT_CHARS}.",
+            )
+        if raw > _MAX_SHELL_MAX_OUTPUT_CHARS:
+            notice = (
+                f"[Requested max_output_chars={raw} exceeds the "
+                f"{_MAX_SHELL_MAX_OUTPUT_CHARS} ceiling; clamped to "
+                f"{_MAX_SHELL_MAX_OUTPUT_CHARS}.]"
+            )
+            return _MAX_SHELL_MAX_OUTPUT_CHARS, notice, None
+        return raw, None, None
+
+    def _configured_max_output_chars(self) -> int:
+        shell_cfg = self._config.get("shell")
+        if not isinstance(shell_cfg, dict):
+            return DEFAULT_SHELL_MAX_OUTPUT_CHARS
+        raw = shell_cfg.get("max_output_chars")
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+            return DEFAULT_SHELL_MAX_OUTPUT_CHARS
+        return min(raw, _MAX_SHELL_MAX_OUTPUT_CHARS)
+
+    def _resolve_extra_env(self, raw: Any) -> tuple[dict[str, str], str | None]:
+        """Validate the model-supplied `env` mapping against the denylist."""
+        if raw is None:
+            return {}, None
+        if not isinstance(raw, dict):
+            return {}, "shell.env must be an object of string keys and values."
+        if len(raw) > _SHELL_ENV_MAX_ENTRIES:
+            return {}, f"shell.env accepts at most {_SHELL_ENV_MAX_ENTRIES} entries."
+        denylist = self._configured_env_denylist()
+        extra: dict[str, str] = {}
+        for key, value in raw.items():
+            if not isinstance(key, str) or not _ENV_NAME_PATTERN.match(key):
+                return {}, (
+                    "shell.env keys must be environment variable names "
+                    "matching [A-Za-z_][A-Za-z0-9_]*."
+                )
+            if not isinstance(value, str):
+                return {}, f"shell.env value for {key} must be a string."
+            if len(value.encode("utf-8")) > _SHELL_ENV_MAX_VALUE_BYTES:
+                return {}, (
+                    f"shell.env value for {key} exceeds "
+                    f"{_SHELL_ENV_MAX_VALUE_BYTES} bytes."
+                )
+            pattern = _denylisted_pattern(key, denylist)
+            if pattern is not None:
+                return {}, (
+                    f"shell.env key {key} is refused by the "
+                    f"shell.env_denylist pattern '{pattern}'."
+                )
+            extra[key] = value
+        return extra, None
+
+    def _configured_env_denylist(self) -> tuple[str, ...]:
+        """Denylist patterns from config, defaulting (and failing) closed."""
+        shell_cfg = self._config.get("shell")
+        if not isinstance(shell_cfg, dict) or "env_denylist" not in shell_cfg:
+            return DEFAULT_SHELL_ENV_DENYLIST
+        raw = shell_cfg.get("env_denylist")
+        if not isinstance(raw, list):
+            return DEFAULT_SHELL_ENV_DENYLIST
+        patterns = tuple(
+            entry.strip() for entry in raw if isinstance(entry, str) and entry.strip()
+        )
+        if len(patterns) != len(raw):
+            # A malformed entry means the operator's intent is unclear; fall back
+            # to the default rather than to a narrower list they did not choose.
+            return DEFAULT_SHELL_ENV_DENYLIST
+        return patterns
 
     def _shell_env(self) -> dict[str, str]:
         """Build the shell child environment from the allowlist, not by inheritance."""
@@ -209,6 +477,33 @@ class Tools:
                 "properties": {
                     "command": {"type": "string"},
                     "timeout_seconds": {"type": "number", "default": 60.0},
+                    "workdir": {
+                        "type": "string",
+                        "description": (
+                            "Existing directory to run the command in. "
+                            "Defaults to the agent's current directory."
+                        ),
+                    },
+                    "env": {
+                        "type": "object",
+                        "additionalProperties": {"type": "string"},
+                        "description": (
+                            "Extra environment variables for this command "
+                            f"(at most {_SHELL_ENV_MAX_ENTRIES} entries, values under "
+                            f"{_SHELL_ENV_MAX_VALUE_BYTES} bytes). Credential-shaped "
+                            "names are refused; never put a secret here."
+                        ),
+                    },
+                    "max_output_chars": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": _MAX_SHELL_MAX_OUTPUT_CHARS,
+                        "description": (
+                            "Character budget for stdout and stderr, split between the "
+                            "head and the tail of each. Output beyond it is cut, with a "
+                            "notice naming the file holding the full stream."
+                        ),
+                    },
                 },
                 "required": ["command"],
                 "additionalProperties": False,
@@ -415,15 +710,29 @@ class Tools:
         return max_results
 
 
-def _truncate_output(text: str, *, chunk_size: int = _OUTPUT_CHUNK_SIZE) -> str:
-    if len(text) <= chunk_size * 2:
-        return text
-    omitted_chars = len(text) - (chunk_size * 2)
-    return (
-        f"{text[:chunk_size]}\n"
-        f"...[truncated {omitted_chars} chars]...\n"
-        f"{text[-chunk_size:]}"
-    )
+def _resolve_workdir(raw: Any) -> tuple[str | None, str | None]:
+    """Validate the `workdir` argument, returning ``(cwd, error)``."""
+    if raw is None:
+        return None, None
+    if not isinstance(raw, str) or not raw.strip():
+        return None, "shell.workdir must be a non-empty string when provided."
+    candidate = Path(raw.strip()).expanduser()
+    try:
+        resolved = candidate.resolve(strict=True)
+    except OSError:
+        return None, f"shell.workdir does not exist: {raw}"
+    if not resolved.is_dir():
+        return None, f"shell.workdir is not a directory: {raw}"
+    return str(resolved), None
+
+
+def _denylisted_pattern(name: str, patterns: tuple[str, ...]) -> str | None:
+    """First denylist glob matching ``name``, compared case-insensitively."""
+    upper = name.upper()
+    for pattern in patterns:
+        if fnmatch.fnmatchcase(upper, pattern.upper()):
+            return pattern
+    return None
 
 
 def wrap_external_data(payload: dict[str, Any]) -> str:

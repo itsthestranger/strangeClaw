@@ -32,7 +32,7 @@ WORKDIR /opt/strangeclaw
 RUN mkdir -p agent
 COPY agent/__init__.py agent/agent.py agent/broker_client.py agent/llm_proxy.py agent/llm_types.py \
      agent/protocol.py agent/skills.py agent/subagents.py agent/textextract.py agent/tools.py \
-     agent/transport.py ./agent/
+     agent/transport.py agent/truncate.py ./agent/
 COPY skills ./skills
 COPY firecracker/rootfs/entrypoint.sh /tmp/entrypoint.sh
 

@@ -24,7 +24,12 @@ from typing import Any, Protocol, cast
 
 from agent.broker_client import HostServiceError
 from agent.protocol import decode_event, encode_event
-from agent.tools import CAPABILITY_TOOL_NAMES, default_tool_toggles
+from agent.tools import (
+    CAPABILITY_TOOL_NAMES,
+    DEFAULT_SHELL_ENV_DENYLIST,
+    DEFAULT_SHELL_MAX_OUTPUT_CHARS,
+    default_tool_toggles,
+)
 from agent.transport import DEFAULT_MAX_FRAME_BYTES, derive_max_frame_bytes
 from host_secrets import load_secrets
 from sandbox.broker import RequestBroker
@@ -1782,6 +1787,9 @@ def _validate_agent_config_payload(payload: Mapping[str, Any]) -> None:
     context = payload.get("context")
     if context is not None and not isinstance(context, Mapping):
         raise FirecrackerConfigError("config.context must be an object when provided.")
+    shell = payload.get("shell")
+    if shell is not None and not isinstance(shell, Mapping):
+        raise FirecrackerConfigError("config.shell must be an object when provided.")
     subagents = payload.get("subagents")
     if subagents is not None and not isinstance(subagents, Mapping):
         raise FirecrackerConfigError("config.subagents must be an object when provided.")
@@ -1861,7 +1869,11 @@ def _coerce_agent_config_template(
             "context": {
                 "token_budget": 4000,
                 "summary_threshold": 10,
-                "max_output_chars": 8000,
+            },
+            "shell": {
+                "env_passthrough": [],
+                "env_denylist": list(DEFAULT_SHELL_ENV_DENYLIST),
+                "max_output_chars": DEFAULT_SHELL_MAX_OUTPUT_CHARS,
             },
             "subagents": {
                 "enabled": False,
@@ -1976,7 +1988,6 @@ def _sanitize_agent_config_for_mmds(config: Mapping[str, Any]) -> dict[str, Any]
         context = {}
     context.setdefault("token_budget", 4000)
     context.setdefault("summary_threshold", 10)
-    context.setdefault("max_output_chars", 8000)
 
     host_services_raw = config.get("host_services")
     llm_timeout_seconds = 120
@@ -1993,6 +2004,10 @@ def _sanitize_agent_config_for_mmds(config: Mapping[str, Any]) -> dict[str, Any]
         "approval_mode": approval_mode,
         "max_iterations": max_iterations,
         "context": context,
+        # The shell tool runs in the guest, so its limits have to cross the
+        # boundary or `shell.max_output_chars` and `shell.env_denylist` would be
+        # host-only knobs that change nothing in Fire mode.
+        "shell": _sanitize_shell_for_mmds(config),
         "subagents": _sanitize_subagents_for_mmds(config),
         # The frame cap crosses into the guest so both readers bound their
         # buffers at the same configured value instead of silently diverging.
@@ -2003,6 +2018,47 @@ def _sanitize_agent_config_for_mmds(config: Mapping[str, Any]) -> dict[str, Any]
     }
     _validate_agent_config_payload(payload)
     return payload
+
+
+def _sanitize_shell_for_mmds(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Produce the non-secret shell-tool settings delivered to the guest via MMDS.
+
+    Only names and limits cross: `env_passthrough` carries variable *names* (the
+    guest reads the values from its own environment), and `env_denylist` carries
+    glob patterns. No value from the host environment is copied here.
+    """
+    raw = config.get("shell")
+    src: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+
+    passthrough_raw = src.get("env_passthrough")
+    passthrough = (
+        [name for name in passthrough_raw if isinstance(name, str) and name.strip()]
+        if isinstance(passthrough_raw, list)
+        else []
+    )
+
+    denylist_raw = src.get("env_denylist")
+    denylist = (
+        [item for item in denylist_raw if isinstance(item, str) and item.strip()]
+        if isinstance(denylist_raw, list)
+        else list(DEFAULT_SHELL_ENV_DENYLIST)
+    )
+
+    max_output_chars_raw = src.get("max_output_chars", DEFAULT_SHELL_MAX_OUTPUT_CHARS)
+    if (
+        isinstance(max_output_chars_raw, bool)
+        or not isinstance(max_output_chars_raw, int)
+        or max_output_chars_raw <= 0
+    ):
+        max_output_chars = DEFAULT_SHELL_MAX_OUTPUT_CHARS
+    else:
+        max_output_chars = max_output_chars_raw
+
+    return {
+        "env_passthrough": passthrough,
+        "env_denylist": denylist,
+        "max_output_chars": max_output_chars,
+    }
 
 
 def _sanitize_subagents_for_mmds(config: Mapping[str, Any]) -> dict[str, Any]:

@@ -25,7 +25,7 @@ from agent.llm_types import (
     ToolCall,
 )
 from agent.skills import Skills, SkillsError
-from agent.tools import ToolResult, Tools, wrap_external_data
+from agent.tools import SPILL_DIR_NAME, ToolResult, Tools, wrap_external_data
 from agent.transport import DEFAULT_MAX_FRAME_BYTES, VsockTransport
 
 # Quiet by default: emits nothing unless a handler is configured. The Fire guest
@@ -374,7 +374,7 @@ class Agent:
         self._skills_dir = skills_dir
         self._skills = Skills(skills_dir, max_file_chars=skills_max_file_chars)
         self._broker = broker
-        self._tools = Tools(self._agent_config or {}, broker=broker)
+        self._tools = Tools(self._agent_config or {}, broker=broker, output_dir=output_dir)
         self._subagent_runner = subagent_runner
         self._subagents_settings = _read_subagents_settings(self._agent_config)
         self._subagents_enabled = _read_subagents_enabled(self._agent_config)
@@ -430,6 +430,7 @@ class Agent:
         """Run one task from transport input."""
         task_event = self._wait_for_task_event()
         if task_event is None:
+            self._tools.reset_task_state()
             return
         self._run_task_guarded(task_event)
 
@@ -438,6 +439,9 @@ class Agent:
         while True:
             task_event = self._wait_for_task_event()
             if task_event is None:
+                # Stop while idle: clear the spilled shell output before the
+                # process (or, in Fire, the session) goes away.
+                self._tools.reset_task_state()
                 return
             self._run_task_guarded(task_event)
 
@@ -471,6 +475,9 @@ class Agent:
         goal = task_event["text"]
         approval_mode = task_event["approval_mode"]
         self._active_session_id = str(task_event.get("session_id") or "")
+        # Drops the previous task's spilled shell output and restarts the spill
+        # numbering, so one task never reads or exports another task's logs.
+        self._tools.reset_task_state(self._active_session_id or None)
         self._subagent_children_spawned = 0
         self._deadline = (
             time.monotonic() + self._task_timeout_seconds
@@ -1483,6 +1490,11 @@ class Agent:
             if root not in resolved_path.parents:
                 return [], f"Invalid output file path: {file_path}"
             rel_path = resolved_path.relative_to(root).as_posix()
+            if rel_path == SPILL_DIR_NAME or rel_path.startswith(f"{SPILL_DIR_NAME}/"):
+                # Spilled tool output is scratch for the model inside the sandbox,
+                # not a deliverable: a multi-megabyte log must never ride out on
+                # `done.files` (and would blow the export budget if it did).
+                continue
             size_bytes = resolved_path.stat().st_size
             if size_bytes > limit_bytes:
                 return (

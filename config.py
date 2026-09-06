@@ -10,7 +10,11 @@ from typing import Any, cast
 
 import yaml
 
-from agent.tools import default_tool_toggles
+from agent.tools import (
+    DEFAULT_SHELL_ENV_DENYLIST,
+    DEFAULT_SHELL_MAX_OUTPUT_CHARS,
+    default_tool_toggles,
+)
 from agent.transport import derive_max_frame_bytes
 
 DEFAULT_FALLBACK_CONFIG = Path(__file__).resolve().parent / "config.example.yaml"
@@ -31,7 +35,6 @@ REQUIRED_FIELDS: tuple[tuple[str, ...], ...] = (
     ("llm", "temperature"),
     ("context", "token_budget"),
     ("context", "summary_threshold"),
-    ("context", "max_output_chars"),
     ("loop", "max_iterations"),
     ("firecracker", "binary"),
     ("firecracker", "kernel"),
@@ -284,19 +287,28 @@ def _validate_tools_optional_fields(config: dict[str, Any]) -> None:
 
 
 def _validate_shell_optional_fields(config: dict[str, Any]) -> None:
-    """Normalize `shell.env_passthrough`, the operator-added shell env allowlist.
+    """Normalize the `shell` section: env passthrough, env denylist, output cap.
 
     The shell tool builds its child environment from a fixed allowlist rather
-    than inheriting the parent environment; this list names the extra variables
-    an operator wants forwarded. It defaults to empty.
+    than inheriting the parent environment; `env_passthrough` names the extra
+    variables an operator wants forwarded, and defaults to empty. `env_denylist`
+    is the other half of that composition: the allowlist decides what is
+    inherited, the denylist decides which names the *model* may add through the
+    tool's `env` argument. `max_output_chars` is the shell output budget.
     """
     shell_section = config.get("shell")
     if shell_section is None:
-        config["shell"] = {"env_passthrough": []}
-        return
+        shell_section = {}
+        config["shell"] = shell_section
     if not isinstance(shell_section, dict):
         raise ConfigError("Config field shell must be a mapping.")
 
+    _normalize_shell_env_passthrough(shell_section)
+    _normalize_shell_env_denylist(shell_section)
+    _normalize_shell_max_output_chars(config, shell_section)
+
+
+def _normalize_shell_env_passthrough(shell_section: dict[str, Any]) -> None:
     raw_names = shell_section.get("env_passthrough")
     if raw_names is None:
         shell_section["env_passthrough"] = []
@@ -315,6 +327,68 @@ def _validate_shell_optional_fields(config: dict[str, Any]) -> None:
         if name not in normalized:
             normalized.append(name)
     shell_section["env_passthrough"] = normalized
+
+
+def _normalize_shell_env_denylist(shell_section: dict[str, Any]) -> None:
+    raw_patterns = shell_section.get("env_denylist")
+    if raw_patterns is None:
+        shell_section["env_denylist"] = list(DEFAULT_SHELL_ENV_DENYLIST)
+        return
+    if not isinstance(raw_patterns, list):
+        LOGGER.warning(
+            "Config field shell.env_denylist must be a list of patterns; "
+            "falling back to the default denylist %s.",
+            ", ".join(DEFAULT_SHELL_ENV_DENYLIST),
+        )
+        shell_section["env_denylist"] = list(DEFAULT_SHELL_ENV_DENYLIST)
+        return
+
+    normalized: list[str] = []
+    for entry in raw_patterns:
+        if not isinstance(entry, str) or not entry.strip():
+            LOGGER.warning(
+                "Config field shell.env_denylist entries must be non-empty strings; "
+                "falling back to the default denylist %s.",
+                ", ".join(DEFAULT_SHELL_ENV_DENYLIST),
+            )
+            shell_section["env_denylist"] = list(DEFAULT_SHELL_ENV_DENYLIST)
+            return
+        pattern = entry.strip()
+        if pattern not in normalized:
+            normalized.append(pattern)
+    shell_section["env_denylist"] = normalized
+
+
+def _normalize_shell_max_output_chars(
+    config: dict[str, Any], shell_section: dict[str, Any]
+) -> None:
+    """Set `shell.max_output_chars`, honouring the deprecated `context` key once.
+
+    `context.max_output_chars` was validated and shipped to the guest but read by
+    nothing (backlog `D7`). It is accepted for one release: the value maps onto
+    the key that is actually read, with a warning naming it, and is then dropped
+    so it cannot go on looking like a live knob.
+    """
+    legacy_section = config.get("context")
+    if isinstance(legacy_section, dict) and "max_output_chars" in legacy_section:
+        legacy_value = legacy_section.pop("max_output_chars")
+        LOGGER.warning(
+            "Config field context.max_output_chars is deprecated and will be removed; "
+            "use shell.max_output_chars instead."
+        )
+        if "max_output_chars" not in shell_section:
+            shell_section["max_output_chars"] = legacy_value
+
+    raw_value = shell_section.get("max_output_chars", DEFAULT_SHELL_MAX_OUTPUT_CHARS)
+    if isinstance(raw_value, bool):
+        raise ConfigError("Config field shell.max_output_chars must be an integer.")
+    try:
+        max_output_chars = int(raw_value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError("Config field shell.max_output_chars must be an integer.") from exc
+    if max_output_chars <= 0:
+        raise ConfigError("Config field shell.max_output_chars must be greater than zero.")
+    shell_section["max_output_chars"] = max_output_chars
 
 
 def _validate_web_search_optional_fields(config: dict[str, Any]) -> None:

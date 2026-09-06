@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +11,7 @@ import pytest
 import yaml
 
 from agent.agent import _read_host_service_max_frame_bytes
+from agent.tools import DEFAULT_SHELL_ENV_DENYLIST
 from config import ConfigError, load_config
 from sandbox.fire import _max_frame_bytes, _sanitize_agent_config_for_mmds
 
@@ -28,7 +30,6 @@ def _base_config(api_key: str = "${ANTHROPIC_API_KEY}") -> dict[str, Any]:
         "context": {
             "token_budget": 4000,
             "summary_threshold": 10,
-            "max_output_chars": 8000,
         },
         "loop": {"max_iterations": 50},
         "skills": {"directory": "./skills"},
@@ -138,6 +139,79 @@ def test_load_config_rejects_non_mapping_shell_section(tmp_path: Path) -> None:
         load_config(config_path)
 
 
+def test_load_config_maps_deprecated_context_max_output_chars(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The dead `context.max_output_chars` knob (backlog D7) now warns and maps."""
+    config_path = tmp_path / "config.yaml"
+    config = _base_config(api_key="plain-key")
+    config["context"]["max_output_chars"] = 20
+    _write_config(config_path, config)
+
+    with caplog.at_level(logging.WARNING, logger="config"):
+        loaded = load_config(config_path)
+
+    assert loaded["shell"]["max_output_chars"] == 20
+    assert "max_output_chars" not in loaded["context"]
+    assert any(
+        "context.max_output_chars is deprecated" in record.message
+        and "shell.max_output_chars" in record.message
+        for record in caplog.records
+    )
+
+
+def test_load_config_prefers_shell_max_output_chars_over_deprecated_key(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    config = _base_config(api_key="plain-key")
+    config["context"]["max_output_chars"] = 20
+    config["shell"] = {"max_output_chars": 500}
+    _write_config(config_path, config)
+
+    with caplog.at_level(logging.WARNING, logger="config"):
+        loaded = load_config(config_path)
+
+    assert loaded["shell"]["max_output_chars"] == 500
+
+
+def test_load_config_rejects_non_positive_shell_max_output_chars(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    config = _base_config(api_key="plain-key")
+    config["shell"] = {"max_output_chars": 0}
+    _write_config(config_path, config)
+
+    with pytest.raises(ConfigError, match="shell.max_output_chars must be greater than zero"):
+        load_config(config_path)
+
+
+def test_load_config_normalizes_shell_env_denylist(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    config = _base_config(api_key="plain-key")
+    config["shell"] = {"env_denylist": [" *CREDENTIAL* ", "*CREDENTIAL*"]}
+    _write_config(config_path, config)
+
+    loaded = load_config(config_path)
+
+    assert loaded["shell"]["env_denylist"] == ["*CREDENTIAL*"]
+
+
+def test_load_config_falls_back_to_default_env_denylist_on_bad_entry(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A malformed denylist falls back to the default, never to an empty list."""
+    config_path = tmp_path / "config.yaml"
+    config = _base_config(api_key="plain-key")
+    config["shell"] = {"env_denylist": ["*KEY*", 7]}
+    _write_config(config_path, config)
+
+    with caplog.at_level(logging.WARNING, logger="config"):
+        loaded = load_config(config_path)
+
+    assert loaded["shell"]["env_denylist"] == list(DEFAULT_SHELL_ENV_DENYLIST)
+    assert any("env_denylist" in record.message for record in caplog.records)
+
+
 def test_load_config_reports_missing_file(tmp_path: Path) -> None:
     with pytest.raises(ConfigError, match="Config file not found"):
         load_config(tmp_path / "does-not-exist.yaml")
@@ -172,7 +246,11 @@ def test_load_config_sets_optional_defaults(tmp_path: Path) -> None:
         "format": "brave",
         "max_results": 10,
     }
-    assert loaded["shell"] == {"env_passthrough": []}
+    assert loaded["shell"] == {
+        "env_passthrough": [],
+        "env_denylist": ["*KEY*", "*TOKEN*", "*SECRET*", "*PASSWORD*", "AWS_*", "GOOGLE_*"],
+        "max_output_chars": 8000,
+    }
     assert loaded["web_fetch"] == {"max_response_bytes": 524288}
     assert loaded["skills"] == {"directory": "./skills", "max_file_chars": 20000}
     assert loaded["host_services"] == {

@@ -72,9 +72,53 @@ Names listed here are appended to the allowlist. An allowlisted name that is
 absent from the parent environment is left unset in the child rather than being
 passed as an empty string.
 
+The model can also set variables per call with the tool's `env` argument (at
+most 32 entries, values under 4 KiB). Those are layered on top of the inherited
+allowlist, and are filtered by a denylist of glob patterns matched
+case-insensitively against the upper-cased name:
+
+```yaml
+shell:
+  env_denylist: ["*KEY*", "*TOKEN*", "*SECRET*", "*PASSWORD*", "AWS_*", "GOOGLE_*"]
+```
+
+The two lists compose: the allowlist decides what the child *inherits*, the
+denylist decides what the model may *add*. A rejected key comes back as an error
+observation naming the pattern that matched. Setting `env_denylist` replaces the
+default list; a malformed value falls back to the default with a warning rather
+than to no denylist at all. It is a naming heuristic, not a secret detector.
+
 This is least-privilege hygiene, not an isolation boundary: Yolo mode runs
 directly on the host, and the shell tool can still read any file the operating
 system user can read. Use Fire mode when isolation is the requirement.
+
+## Shell Output
+
+`shell` results are capped, with the head and the tail of each stream kept and
+the middle dropped — errors live at the end, so a head-only cut is the wrong
+shape:
+
+```yaml
+shell:
+  max_output_chars: 8000
+```
+
+The budget is split evenly between head and tail, per stream. A single call may
+raise or lower it with the tool's `max_output_chars` argument; values above the
+hard ceiling of `100000` are clamped, with a notice on stderr.
+
+When a stream is cut, the truncated text carries a notice stating what was
+omitted and where to find it, and the **full** stream is written inside the
+sandbox to `<output_dir>/.logs/<task>-<n>.out` (or `.err`, mode `0700`). The
+observation also carries `full_stdout_path` / `full_stderr_path`, so the model
+can `sed`, `grep` or `wc` its own log in a following `shell` call. These spill
+files are scratch: they are cleared at task start and on stop, and excluded from
+the `done.files` export.
+
+> **Deprecated:** `context.max_output_chars` was validated and shipped to the
+> guest but read by no code. It is accepted for one more release — it logs a
+> warning and maps onto `shell.max_output_chars` when that key is unset — and
+> will then be removed. Move the value to `shell.max_output_chars`.
 
 ## Web Search
 
