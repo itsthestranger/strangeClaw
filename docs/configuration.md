@@ -161,6 +161,42 @@ headers, response size, and rate limits before injecting credentials.
 Integration auth supports `bearer` and `header` modes. Query-string credential
 injection is not supported.
 
+## Public URL Policy
+
+`http_request` calls that name no integration, and every `web_fetch` call, run
+under the broker's public policy:
+
+```yaml
+broker:
+  public_policy:
+    enabled: true
+    allowed_methods: [GET]
+    max_response_bytes: 524288
+    denied_hosts:
+      - metadata.google.internal
+      - "*.internal"
+      - "*.local"
+      - localhost
+      - 169.254.169.254
+```
+
+`denied_hosts` is a list of case-insensitive `fnmatch` globs matched against the
+URL's hostname **before** DNS resolution is attempted, so a denied name never
+gets a DNS answer that could point at internal infrastructure. It is checked on
+the initial request and again on every redirect hop.
+
+Setting `denied_hosts` **replaces** the default list shown above; it does not
+extend it. Omit the key to keep the default. A value that is not a non-empty
+list of non-empty strings (an empty list included) is treated as
+misconfiguration: the broker logs a warning and uses the default list, so a
+typo can never widen egress.
+
+Hosts that pass the denied-host list are then resolved and every resolved
+address is checked against the blocked address classes (private, loopback,
+link-local, multicast, unspecified, and their IPv4-mapped IPv6 forms). The
+approved address is pinned for the connection — see
+[`docs/security-notes/K1.md`](security-notes/K1.md).
+
 ## Secrets
 
 Create the host-side secrets file from the example:

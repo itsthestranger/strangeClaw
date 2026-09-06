@@ -83,6 +83,18 @@ broker:
     allowed_methods: [GET]
     # Response size cap (bytes) for the public policy path.
     max_response_bytes: 524288
+    # Hostnames refused before DNS resolution is attempted, as
+    # case-insensitive fnmatch globs. Applies to public http_request and
+    # web_fetch, including every redirect hop. Setting this key REPLACES the
+    # default list below rather than adding to it; omit it to keep the
+    # default. A malformed value (not a non-empty list of non-empty strings)
+    # falls back to the default and logs a warning.
+    denied_hosts:
+      - metadata.google.internal
+      - "*.internal"
+      - "*.local"
+      - localhost
+      - 169.254.169.254
     # Set enabled: false to require integration: "<name>" for every
     # http_request call.
 

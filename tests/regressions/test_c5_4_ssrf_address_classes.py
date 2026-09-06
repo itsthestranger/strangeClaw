@@ -307,3 +307,93 @@ def test_handle_web_fetch_denies_unsupported_scheme() -> None:
     assert result["success"] is False
     assert result["error"] == "policy_denied"
     assert "unsupported URL scheme" in str(result.get("reason", ""))
+
+
+def _fake_getaddrinfo_multi(*ips: str) -> list[tuple[object, object, object, object, object]]:
+    return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (ip, 0)) for ip in ips]
+
+
+def test_ssrf_check_denies_when_any_resolved_address_is_blocked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = _broker()
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port: _fake_getaddrinfo_multi("93.184.216.34", "10.1.2.3"),
+    )
+
+    result = broker._ssrf_check("https://example.com/path")
+
+    assert result == PolicyResult(
+        allowed=False,
+        reason="SSRF: example.com resolves to blocked address 10.1.2.3",
+    )
+
+
+def test_ssrf_decision_pins_the_first_approved_address(monkeypatch: pytest.MonkeyPatch) -> None:
+    broker = _broker()
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port: _fake_getaddrinfo_multi("93.184.216.34", "23.192.228.80"),
+    )
+
+    decision = broker._ssrf_decision("https://example.com/path")
+
+    assert decision.result == PolicyResult(allowed=True, reason=None)
+    assert decision.pinned_ip == "93.184.216.34"
+
+
+def test_ssrf_decision_pins_the_mapped_ipv4_form(monkeypatch: pytest.MonkeyPatch) -> None:
+    broker = _broker()
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port: _fake_getaddrinfo_v6("::ffff:93.184.216.34"),
+    )
+
+    decision = broker._ssrf_decision("https://example.com/path")
+
+    assert decision.result.allowed is True
+    assert decision.pinned_ip == "93.184.216.34"
+
+
+def test_ssrf_check_denies_when_resolution_yields_no_usable_address(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Nothing to pin to means nothing may be connected to; denying here keeps
+    # the broker from falling back to a name-based (re-resolving) connect.
+    broker = _broker()
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, port: [])
+
+    result = broker._ssrf_check("https://example.com/path")
+
+    assert result == PolicyResult(
+        allowed=False,
+        reason="DNS resolution failed for example.com",
+    )
+
+
+def test_ssrf_check_denies_metadata_host_without_resolving(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broker = _broker()
+    calls: list[str] = []
+
+    def _resolver(host: str, port: object) -> list[object]:
+        calls.append(host)
+        raise AssertionError("denied hosts must never reach the resolver")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _resolver)
+
+    result = broker._ssrf_check("http://metadata.google.internal/computeMetadata/v1/")
+
+    assert result == PolicyResult(
+        allowed=False,
+        reason=(
+            "SSRF: host 'metadata.google.internal' matches denied pattern "
+            "'metadata.google.internal'"
+        ),
+    )
+    assert calls == []

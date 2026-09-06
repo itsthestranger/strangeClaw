@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import socket
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +12,8 @@ import pytest
 import session
 from adapters.cli import CLIAdapter
 from agent.skills import Skills, SkillsError
+from sandbox.broker import RequestBroker
+from tests.broker_helpers import _broker_config, _credentials, _fake_getaddrinfo
 
 
 class FakeSandbox:
@@ -84,3 +87,43 @@ def test_api_key_not_persisted_to_session_state(
     assert secret not in content
     loaded = json.loads(content)
     assert loaded["llm"]["api_key"] == "[REDACTED]"
+
+
+def test_broker_denies_dns_rebinding_to_a_private_address(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A rebinding resolver must never get the broker to connect privately.
+
+    The pre-flight check and the connect both use the *first* answer (K1.13):
+    when that answer is private the request is denied outright, and when it is
+    public the connection is pinned to it, so a later private answer is unused.
+    """
+    answers = iter(["10.0.0.5", "93.184.216.34"])
+
+    def _rebinding(host: str, port: object) -> list[object]:
+        _ = (host, port)
+        return list(_fake_getaddrinfo(next(answers)))
+
+    monkeypatch.setattr(socket, "getaddrinfo", _rebinding)
+    broker = RequestBroker(credentials=_credentials(), config=_broker_config())
+
+    result = broker.handle({"action": "web_fetch", "url": "https://rebind.example.com/x"})
+
+    assert result["success"] is False
+    assert result["error"] == "policy_denied"
+    assert "resolves to blocked address 10.0.0.5" in str(result["reason"])
+
+
+def test_broker_denies_metadata_host_before_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _resolver(host: str, port: object) -> list[object]:
+        _ = (host, port)
+        raise AssertionError("denied hosts must never reach the resolver")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _resolver)
+    broker = RequestBroker(credentials=_credentials(), config=_broker_config())
+
+    result = broker.handle({"action": "web_fetch", "url": "http://169.254.169.254/latest/meta-data"})
+
+    assert result["success"] is False
+    assert result["error"] == "policy_denied"
+    assert "matches denied pattern" in str(result["reason"])

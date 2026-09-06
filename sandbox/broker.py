@@ -10,12 +10,17 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from fnmatch import fnmatch
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 import requests
+from requests import PreparedRequest
+from requests.adapters import HTTPAdapter
 
 from host_secrets import list_integration_names
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from urllib3.connectionpool import HTTPConnectionPool
 
 LOGGER = logging.getLogger(__name__)
 _DEFAULT_PUBLIC_MAX_RESPONSE_BYTES = 524288
@@ -23,8 +28,19 @@ _DEFAULT_WEB_FETCH_MAX_RESPONSE_BYTES = 524288
 _MAX_REDIRECT_HOPS = 5
 _REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
 _PUBLIC_ALLOWED_SCHEMES = {"http", "https"}
+_DEFAULT_PORT_BY_SCHEME = {"http": 80, "https": 443}
+# Hostnames denied before DNS resolution is even attempted (K1.13). These are
+# the names that commonly front cloud/link-local metadata services and internal
+# split-horizon zones, where a single malicious DNS answer is enough to reach
+# host-local infrastructure. Case-insensitive fnmatch globs.
+_DEFAULT_DENIED_HOSTS: tuple[str, ...] = (
+    "metadata.google.internal",
+    "*.internal",
+    "*.local",
+    "localhost",
+    "169.254.169.254",
+)
 _Handler = Callable[[dict[str, Any]], dict[str, Any]]
-_RedirectGuard = Callable[[str, str], dict[str, Any] | None]
 
 
 @dataclass
@@ -33,6 +49,19 @@ class PolicyResult:
 
     allowed: bool
     reason: str | None
+
+
+@dataclass(frozen=True)
+class SsrfDecision:
+    """An SSRF verdict plus the single address the connection must be pinned to.
+
+    ``pinned_ip`` is the first resolved address that passed the address-class
+    check. It is ``None`` whenever the verdict denies, so an approved request
+    always carries exactly one address and a denied one carries none.
+    """
+
+    result: PolicyResult
+    pinned_ip: str | None
 
 
 @dataclass(frozen=True)
@@ -129,6 +158,118 @@ class Policy:
         )
 
 
+class _PinnedHostAdapter(HTTPAdapter):
+    """Transport adapter that connects to one pre-validated IP address.
+
+    The broker resolves and validates a hostname before it connects (see
+    ``RequestBroker._ssrf_decision``). Handing the original URL to ``requests``
+    would resolve the name a second time at connect time, which is the window a
+    DNS-rebinding server needs: answer public for the check, private for the
+    connect. This adapter closes that window by routing the connection to the
+    address that was actually validated, while everything else stays name-based:
+
+    * the request URL that ``requests`` prepares and logs is untouched;
+    * the ``Host`` header is set from the original URL's authority;
+    * for HTTPS, SNI (``server_hostname``) and certificate hostname
+      verification (``assert_hostname``) both use the original hostname, so
+      certificate validation is unchanged and still fails on a mismatch.
+    """
+
+    def __init__(self, *, hostname: str, pinned_ip: str, port: int, scheme: str) -> None:
+        self.hostname = hostname
+        self.pinned_ip = pinned_ip
+        self.port = port
+        self.scheme = scheme
+        self.connect_host = _as_url_host(pinned_ip)
+        self.host_header = _host_header(hostname, port, scheme)
+        super().__init__()
+
+    def add_headers(self, request: PreparedRequest, **kwargs: Any) -> None:
+        super().add_headers(request, **kwargs)
+        request.headers["Host"] = self.host_header
+
+    def get_connection_with_tls_context(
+        self,
+        request: PreparedRequest,
+        verify: bool | str,
+        proxies: dict[str, str] | None = None,
+        cert: str | tuple[str, str] | None = None,
+    ) -> HTTPConnectionPool:
+        if proxies and requests.utils.select_proxy(request.url or "", proxies) is not None:
+            raise RuntimeError("cannot pin a connection that is routed through a proxy")
+        host_params, pool_kwargs = self.build_connection_pool_key_attributes(request, verify, cert)
+        scheme = str(host_params.get("scheme") or self.scheme).lower()
+        return self._connection_from_pin(scheme, _to_int(host_params.get("port")), pool_kwargs)
+
+    def get_connection(
+        self,
+        url: str,
+        proxies: dict[str, str] | None = None,
+    ) -> HTTPConnectionPool:
+        # Legacy hook, used by requests < 2.32. Overridden so the pin holds on
+        # both adapter APIs rather than silently falling back to a name lookup.
+        if proxies and requests.utils.select_proxy(url, proxies) is not None:
+            raise RuntimeError("cannot pin a connection that is routed through a proxy")
+        split = urlsplit(url)
+        return self._connection_from_pin(split.scheme.lower(), split.port, {})
+
+    def _connection_from_pin(
+        self,
+        scheme: str,
+        port: int | None,
+        pool_kwargs: dict[str, Any],
+    ) -> HTTPConnectionPool:
+        kwargs = dict(pool_kwargs)
+        if scheme == "https":
+            # urllib3 forwards both to the HTTPSConnection: server_hostname
+            # drives SNI, assert_hostname drives the post-handshake certificate
+            # hostname match. Neither is accepted by a plain HTTP pool.
+            kwargs["server_hostname"] = self.hostname
+            kwargs["assert_hostname"] = self.hostname
+        return self.poolmanager.connection_from_host(
+            host=self.connect_host,
+            port=port or self.port,
+            scheme=scheme,
+            pool_kwargs=kwargs,
+        )
+
+
+def _as_url_host(host: str) -> str:
+    """Return ``host`` in URL authority form, bracketing IPv6 literals."""
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]"
+    return host
+
+
+def _host_header(hostname: str, port: int, scheme: str) -> str:
+    """Build the ``Host`` header for the original URL's authority."""
+    host = _as_url_host(hostname)
+    if port == _DEFAULT_PORT_BY_SCHEME.get(scheme):
+        return host
+    return f"{host}:{port}"
+
+
+def _mount_pinned_adapter(session: requests.Session, url: str, pinned_ip: str) -> None:
+    """Mount a :class:`_PinnedHostAdapter` for ``url``'s scheme on ``session``.
+
+    Raises on any malformed input; the caller turns that into a denial rather
+    than letting an unpinned connection proceed.
+    """
+    split = urlsplit(url)
+    scheme = split.scheme.lower()
+    hostname = split.hostname
+    if scheme not in _PUBLIC_ALLOWED_SCHEMES or not hostname:
+        raise ValueError(f"cannot pin a connection for URL '{url}'")
+    port = split.port or _DEFAULT_PORT_BY_SCHEME[scheme]
+    adapter = _PinnedHostAdapter(
+        hostname=hostname,
+        pinned_ip=pinned_ip,
+        port=port,
+        scheme=scheme,
+    )
+    session.mount(f"{scheme}://", adapter)
+
+
 class _TokenBucket:
     """Simple token-bucket rate limiter."""
 
@@ -150,6 +291,58 @@ class _TokenBucket:
         return True
 
 
+class _RedirectGuard:
+    """Re-gates every redirect hop and records the address the next hop pins to.
+
+    ``__call__`` returns a denial dict or ``None``, exactly as the previous
+    closure-based guards did. When it allows a hop that ran the SSRF check,
+    ``pinned_ip`` holds the address that hop validated, so the next
+    ``_execute`` connects to the address this guard approved rather than
+    re-resolving the redirect target's name.
+    """
+
+    def __init__(
+        self,
+        broker: RequestBroker,
+        *,
+        policy: Policy,
+        integration_name: str,
+        model_headers: dict[str, str],
+        enforce_validation: bool,
+        enforce_ssrf: bool,
+    ) -> None:
+        self._broker = broker
+        self._policy = policy
+        self._integration_name = integration_name
+        self._model_headers = model_headers
+        self._enforce_validation = enforce_validation
+        self._enforce_ssrf = enforce_ssrf
+        self.pinned_ip: str | None = None
+
+    def __call__(self, redirect_url: str, redirect_method: str) -> dict[str, Any] | None:
+        self.pinned_ip = None
+        if self._enforce_validation:
+            validation_denial = self._broker._validate_or_deny(
+                policy=self._policy,
+                integration_name=self._integration_name,
+                method=redirect_method,
+                url=redirect_url,
+                model_headers=self._model_headers,
+            )
+            if validation_denial is not None:
+                return validation_denial
+        if self._enforce_ssrf:
+            ssrf_denial, pinned_ip = self._broker._ssrf_or_deny(
+                integration_name=self._integration_name,
+                method=redirect_method,
+                url=redirect_url,
+            )
+            if ssrf_denial is not None:
+                return ssrf_denial
+            self.pinned_ip = pinned_ip
+        return None
+
+
 class RequestBroker:
     """Host-side broker that validates, executes, and redacts outbound HTTP actions."""
 
@@ -157,6 +350,7 @@ class RequestBroker:
         self._credentials = credentials
         self._policies: dict[str, Policy] = {}
         self._config = config
+        self._denied_hosts = _denied_host_patterns(self._public_policy_config())
         self._redaction_tokens = _collect_credential_tokens(credentials)
         self._handlers: dict[str, _Handler] = {
             "http_request": self._handle_http_request,
@@ -320,26 +514,38 @@ class RequestBroker:
         return final_headers, url
 
     def _ssrf_check(self, url: str) -> PolicyResult:
+        return self._ssrf_decision(url).result
+
+    def _ssrf_decision(self, url: str) -> SsrfDecision:
+        """Gate ``url`` and return the address a connection may be pinned to.
+
+        The denied-host list is applied first, before any DNS query, so a name
+        that is denied by policy never reaches the resolver. Every resolved
+        address must then pass the address-class check; the first one that does
+        is the pin. An allowed verdict always carries a pin, so the caller can
+        connect to a validated address instead of re-resolving the name.
+        """
         parsed = urlparse(url)
         scheme = parsed.scheme.lower()
         if scheme not in _PUBLIC_ALLOWED_SCHEMES:
             label = scheme or "<none>"
-            return PolicyResult(
-                allowed=False,
-                reason=f"unsupported URL scheme '{label}' for public URL policy",
-            )
+            return _ssrf_denied(f"unsupported URL scheme '{label}' for public URL policy")
 
         hostname = parsed.hostname
         if not hostname:
-            return PolicyResult(allowed=False, reason="DNS resolution failed for <unknown>")
+            return _ssrf_denied("DNS resolution failed for <unknown>")
+
+        host_lower = hostname.lower()
+        for pattern in self._denied_hosts:
+            if fnmatch(host_lower, pattern):
+                return _ssrf_denied(f"SSRF: host '{host_lower}' matches denied pattern '{pattern}'")
 
         try:
-            # DNS rebinding remains possible between resolution and connect; this
-            # helper is a best-effort policy gate and not DNS pinning.
             infos = socket.getaddrinfo(hostname, None)
         except socket.gaierror:
-            return PolicyResult(allowed=False, reason=f"DNS resolution failed for {hostname}")
+            return _ssrf_denied(f"DNS resolution failed for {hostname}")
 
+        pinned_ip: str | None = None
         for info in infos:
             sockaddr = info[4]
             if not isinstance(sockaddr, tuple) or not sockaddr:
@@ -351,12 +557,16 @@ class RequestBroker:
                 continue
             normalized_ip = self._normalize_public_ip(ip_obj)
             if self._is_blocked_public_ip(normalized_ip):
-                return PolicyResult(
-                    allowed=False,
-                    reason=f"SSRF: {hostname} resolves to blocked address {normalized_ip}",
-                )
+                return _ssrf_denied(f"SSRF: {hostname} resolves to blocked address {normalized_ip}")
+            if pinned_ip is None:
+                pinned_ip = str(normalized_ip)
 
-        return PolicyResult(allowed=True, reason=None)
+        if pinned_ip is None:
+            # No usable address came back, so there is nothing to pin to. Deny
+            # rather than fall through to a name-based (re-resolving) connect.
+            return _ssrf_denied(f"DNS resolution failed for {hostname}")
+
+        return SsrfDecision(PolicyResult(allowed=True, reason=None), pinned_ip)
 
     def _execute(
         self,
@@ -367,10 +577,17 @@ class RequestBroker:
         max_bytes: int,
         *,
         decode_utf8: bool = False,
+        pinned_ip: str | None = None,
     ) -> dict[str, Any]:
         session = requests.Session()
         session.trust_env = False
         try:
+            if pinned_ip is not None:
+                try:
+                    _mount_pinned_adapter(session, url, pinned_ip)
+                except Exception as exc:  # noqa: BLE001
+                    # Fail closed: never fall back to an unpinned connect.
+                    return {"success": False, "error": "pinning_failed", "detail": str(exc)}
             response = session.request(
                 method=method,
                 url=url,
@@ -422,11 +639,13 @@ class RequestBroker:
         headers: dict[str, str],
         body: str | None,
         max_bytes: int,
-        redirect_guard: Callable[[str, str], dict[str, Any] | None] | None = None,
+        redirect_guard: _RedirectGuard | None = None,
         decode_utf8: bool = False,
+        pinned_ip: str | None = None,
     ) -> dict[str, Any]:
         current_method = method.upper()
         current_url = url
+        current_pinned_ip = pinned_ip
         redirects_followed = 0
 
         while True:
@@ -437,6 +656,7 @@ class RequestBroker:
                 body,
                 max_bytes,
                 decode_utf8=decode_utf8,
+                pinned_ip=current_pinned_ip,
             )
             if result.get("success") is False:
                 return result
@@ -464,10 +684,14 @@ class RequestBroker:
                     "detail": f"redirect limit exceeded ({_MAX_REDIRECT_HOPS}) for {url}",
                 }
 
+            # Each hop is re-gated and re-pinned from its own check; a hop
+            # without an SSRF check (named integrations) carries no pin.
+            current_pinned_ip = None
             if redirect_guard is not None:
                 denial = redirect_guard(next_url, current_method)
                 if denial is not None:
                     return denial
+                current_pinned_ip = redirect_guard.pinned_ip
 
             current_url = next_url
 
@@ -557,10 +781,15 @@ class RequestBroker:
             }
 
         final_headers, final_url = self._inject(policy, model_headers, url)
-        redirect_guard = self._make_policy_redirect_guard(
+        # Named integrations reach only policy-allowlisted hosts and run no
+        # SSRF check, so their hops stay unpinned (see docs/security-notes/K1.md).
+        redirect_guard = _RedirectGuard(
+            self,
             policy=policy,
             integration_name=integration_name,
             model_headers=model_headers,
+            enforce_validation=True,
+            enforce_ssrf=False,
         )
 
         return self._execute_with_redirects(
@@ -598,8 +827,9 @@ class RequestBroker:
             if validation_denial is not None:
                 return validation_denial
 
+        pinned_ip: str | None = None
         if enforce_initial_ssrf:
-            ssrf_denial = self._ssrf_or_deny(
+            ssrf_denial, pinned_ip = self._ssrf_or_deny(
                 integration_name=integration_name,
                 method=method,
                 url=url,
@@ -608,12 +838,13 @@ class RequestBroker:
                 return ssrf_denial
 
         final_headers, final_url = self._inject(policy, model_headers, url)
-        redirect_guard = self._make_public_redirect_guard(
+        redirect_guard = _RedirectGuard(
+            self,
             policy=policy,
             integration_name=integration_name,
             model_headers=model_headers,
             enforce_validation=enforce_validation,
-            enforce_redirect_ssrf=enforce_redirect_ssrf,
+            enforce_ssrf=enforce_redirect_ssrf,
         )
 
         return self._execute_with_redirects(
@@ -624,6 +855,7 @@ class RequestBroker:
             max_bytes=max_bytes,
             redirect_guard=redirect_guard,
             decode_utf8=decode_utf8,
+            pinned_ip=pinned_ip,
         )
 
     def _validate_or_deny(
@@ -646,59 +878,13 @@ class RequestBroker:
         integration_name: str,
         method: str,
         url: str,
-    ) -> dict[str, Any] | None:
-        ssrf = self._ssrf_check(url)
-        if ssrf.allowed:
-            return None
-        return self._deny(integration_name, method, url, ssrf.reason or "SSRF denied")
-
-    def _make_policy_redirect_guard(
-        self,
-        *,
-        policy: Policy,
-        integration_name: str,
-        model_headers: dict[str, str],
-    ) -> _RedirectGuard:
-        def guard(redirect_url: str, redirect_method: str) -> dict[str, Any] | None:
-            return self._validate_or_deny(
-                policy=policy,
-                integration_name=integration_name,
-                method=redirect_method,
-                url=redirect_url,
-                model_headers=model_headers,
-            )
-
-        return guard
-
-    def _make_public_redirect_guard(
-        self,
-        *,
-        policy: Policy,
-        integration_name: str,
-        model_headers: dict[str, str],
-        enforce_validation: bool,
-        enforce_redirect_ssrf: bool,
-    ) -> _RedirectGuard:
-        def guard(redirect_url: str, redirect_method: str) -> dict[str, Any] | None:
-            if enforce_validation:
-                validation_denial = self._validate_or_deny(
-                    policy=policy,
-                    integration_name=integration_name,
-                    method=redirect_method,
-                    url=redirect_url,
-                    model_headers=model_headers,
-                )
-                if validation_denial is not None:
-                    return validation_denial
-            if enforce_redirect_ssrf:
-                return self._ssrf_or_deny(
-                    integration_name=integration_name,
-                    method=redirect_method,
-                    url=redirect_url,
-                )
-            return None
-
-        return guard
+    ) -> tuple[dict[str, Any] | None, str | None]:
+        """Return ``(denial, pinned_ip)``; exactly one of the two is set."""
+        decision = self._ssrf_decision(url)
+        if decision.result.allowed:
+            return None, decision.pinned_ip
+        reason = decision.result.reason or "SSRF denied"
+        return self._deny(integration_name, method, url, reason), None
 
     def _handle_web_fetch(self, payload: dict[str, Any]) -> dict[str, Any]:
         parsed = _parse_web_fetch_payload(payload)
@@ -860,6 +1046,39 @@ class RequestBroker:
             return 10
         value = _to_positive_int(section.get("max_results"))
         return value if value is not None else 10
+
+
+def _ssrf_denied(reason: str) -> SsrfDecision:
+    return SsrfDecision(PolicyResult(allowed=False, reason=reason), None)
+
+
+def _denied_host_patterns(public_cfg: dict[str, Any]) -> tuple[str, ...]:
+    """Read ``broker.public_policy.denied_hosts``, falling back to the default.
+
+    A configured list *replaces* the default. Anything that is not a non-empty
+    list of non-empty strings — an empty list included — is treated as
+    misconfiguration and falls back to the default list with a warning, so a
+    malformed config can never widen egress.
+    """
+    raw = public_cfg.get("denied_hosts")
+    if raw is None:
+        return _DEFAULT_DENIED_HOSTS
+    if not isinstance(raw, list) or not raw:
+        LOGGER.warning(
+            "broker.public_policy.denied_hosts must be a non-empty list of "
+            "non-empty strings; using the default denied-host list",
+        )
+        return _DEFAULT_DENIED_HOSTS
+    patterns: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            LOGGER.warning(
+                "broker.public_policy.denied_hosts must be a non-empty list of "
+                "non-empty strings; using the default denied-host list",
+            )
+            return _DEFAULT_DENIED_HOSTS
+        patterns.append(item.strip().lower())
+    return tuple(patterns)
 
 
 def _collect_credential_tokens(credentials: dict[str, Any]) -> tuple[str, ...]:
