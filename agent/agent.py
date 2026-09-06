@@ -61,10 +61,73 @@ EXECUTION_SYSTEM_PROMPT = (
 # Hard safety exits (iteration limits, stop events, sandbox/transport failures)
 # remain runtime-owned and are not model decisions.
 
-SUMMARY_SYSTEM_PROMPT = (
-    "Summarize agent execution history into concise bullet-style text that preserves "
-    "decisions, tool outcomes, and unresolved questions."
+# The resume contract: a summary is a sectioned checkpoint document, not prose.
+# ``_build_done_event`` persists it as ``state.summary``; ``_resume_context``
+# restores it into ``self._history_summary`` on the next task. These headings,
+# in this order, are what ``summary_has_schema`` checks for and what both
+# summarization prompts below instruct the model to produce.
+_SUMMARY_SCHEMA_HEADINGS: tuple[str, ...] = (
+    "## Goal",
+    "## Constraints & Preferences",
+    "## Progress",
+    "### Done",
+    "### In Progress",
+    "### Blocked",
+    "## Key Decisions",
+    "## Next Steps",
+    "## Critical Context",
 )
+
+_SUMMARY_SCHEMA_BLOCK = "\n".join(_SUMMARY_SCHEMA_HEADINGS)
+
+SUMMARY_SYSTEM_PROMPT = (
+    "Summarize agent execution history into a structured Markdown checkpoint "
+    "document. Produce exactly these sections, in this order, using these "
+    "headings verbatim:\n\n"
+    f"{_SUMMARY_SCHEMA_BLOCK}\n\n"
+    "Use bullet lists under each section. Preserve exact file paths, "
+    "identifiers, commands, URLs, and error messages verbatim -- do not "
+    "paraphrase them. Record tool outcomes (exit codes, denials, failures) "
+    "under Progress. Put unresolved questions under Blocked. Never invent "
+    "progress that did not happen. If a section has nothing to report, keep "
+    'its heading and give it a single "- (none)" bullet. Output only the '
+    "document itself, with no preamble or commentary."
+)
+
+SUMMARY_UPDATE_SYSTEM_PROMPT = (
+    "Update a structured Markdown checkpoint document of agent execution "
+    "history given a previous summary and new events. Produce exactly these "
+    "sections, in this order, using these headings verbatim:\n\n"
+    f"{_SUMMARY_SCHEMA_BLOCK}\n\n"
+    "Use bullet lists under each section. PRESERVE every fact from the "
+    "previous summary unless the new events contradict it. ADD what the new "
+    "events introduce. UPDATE by moving items from In Progress to Done or "
+    "Blocked as the new events show. Keep file paths, identifiers, commands, "
+    "URLs, and error messages verbatim. Never drop a Next Step unless it was "
+    "completed, in which case move it to Done. Record tool outcomes (exit "
+    "codes, denials, failures) under Progress. Put unresolved questions under "
+    "Blocked. Never invent progress that did not happen. If a section has "
+    'nothing to report, keep its heading and give it a single "- (none)" '
+    "bullet. Output the full updated document, not a diff, with no preamble "
+    "or commentary."
+)
+
+
+def summary_has_schema(text: str) -> bool:
+    """Return whether ``text`` contains all checkpoint headings, in order.
+
+    A resumed summary that fails this check is still accepted (it may predate
+    this schema, or be a legacy free-text summary) -- see ``_resume_context``,
+    which logs that case at INFO rather than rejecting it.
+    """
+    search_from = 0
+    for heading in _SUMMARY_SCHEMA_HEADINGS:
+        found_at = text.find(heading, search_from)
+        if found_at == -1:
+            return False
+        search_from = found_at + len(heading)
+    return True
+
 
 EXECUTION_ACTION_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -552,6 +615,11 @@ class Agent:
         summary = state.get("summary")
         if isinstance(summary, str) and summary.strip():
             self._history_summary = summary
+            if not summary_has_schema(summary):
+                LOGGER.info(
+                    "Resumed summary lacks the checkpoint schema; treating it as a "
+                    "legacy free-text summary."
+                )
         if len(history) > self._summary_threshold:
             self._history_summarized_count = len(history) - self._summary_threshold
 
@@ -1539,13 +1607,15 @@ class Agent:
 
     def _summarize_history(self, chunk: list[dict[str, Any]]) -> None:
         llm = self._require_llm()
-        summary_input = {
-            "previous_summary": self._history_summary or "",
-            "new_events": chunk,
-        }
+        system_prompt = SUMMARY_SYSTEM_PROMPT
+        summary_input: dict[str, Any] = {}
+        if self._history_summary:
+            system_prompt = SUMMARY_UPDATE_SYSTEM_PROMPT
+            summary_input["previous_summary"] = self._history_summary
+        summary_input["new_events"] = chunk
         response = llm.complete(
             [
-                {"role": "system", "content": SUMMARY_SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": json.dumps(summary_input, ensure_ascii=True)},
             ]
         )

@@ -84,6 +84,17 @@ with nothing left to compact, ends the task with its own distinct reply rather
 than looping. Every other provider failure keeps the older behaviour: it becomes
 an observation the model sees, and the loop continues.
 
+The running summary is not free-form prose: it is a sectioned Markdown
+checkpoint document with a fixed schema (Goal; Constraints & Preferences;
+Progress, split into Done/In Progress/Blocked; Key Decisions; Next Steps;
+Critical Context). A second summarization request updates it in place —
+preserving prior facts, adding what is new, and moving items between Done,
+In Progress, and Blocked — rather than re-deriving it from scratch each time.
+This document is also the resume contract: it round-trips through
+`done.state.summary` into a follow-up task's `state.summary`, and its Next
+Steps and Blocked sections are what tells a resumed run, or a human reading a
+handoff, what to do next and what is still unresolved.
+
 `approval_mode: review` pauses the loop exactly once, between planning and step
 1 of the first execution turn, so the user can accept the plan or send it back
 to be replanned. That is all it does: it gates no tool call, no file write, and
