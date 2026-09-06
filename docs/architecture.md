@@ -120,7 +120,9 @@ already built from scratch by guest init, so this changes nothing there.
 
 `web_fetch` is intentionally a pass-through tool: the broker returns
 `status_code`, `headers`, decoded UTF-8 `body`, and `truncated`. The host does
-not parse or summarize fetched content.
+not parse or summarize fetched content. If the guest wants readable text or
+markdown from a fetched page, it extracts it itself with the stdlib-only
+`agent/textextract.py` (`html.parser`, no new rootfs dependency).
 
 ## Skills
 
