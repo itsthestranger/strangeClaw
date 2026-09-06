@@ -72,6 +72,18 @@ Free-form prose is not a valid execution decision. Completion is a structured
 `agent_done` action. Runtime safety exits still exist for iteration limits,
 transport shutdown, and sandbox failures.
 
+A context-window rejection is the one provider failure the loop treats as its
+own case, because retrying the same prompt cannot succeed and recording the
+failure as an observation only makes the context larger. On overflow the loop
+discards the failed attempt without touching history, folds everything but the
+last couple of turns into the running summary, and retries the same decision
+**once, inside the same iteration** — so the recovery never costs the run a turn
+it got no decision from. One recovery is allowed per task (a subagent is a
+separate agent and gets its own). A second consecutive overflow, or an overflow
+with nothing left to compact, ends the task with its own distinct reply rather
+than looping. Every other provider failure keeps the older behaviour: it becomes
+an observation the model sees, and the loop continues.
+
 `approval_mode: review` pauses the loop exactly once, between planning and step
 1 of the first execution turn, so the user can accept the plan or send it back
 to be replanned. That is all it does: it gates no tool call, no file write, and

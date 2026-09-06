@@ -39,6 +39,26 @@ class LLMRuntimeError(RuntimeError):
         self.message = message
 
 
+class LLMContextOverflowError(LLMRuntimeError):
+    """Raised when the provider rejected a request for exceeding its context window.
+
+    Kept distinct from a plain :class:`LLMRuntimeError` because the two demand
+    opposite responses. A generic runtime failure is transient: the loop records
+    it as an observation and tries again. An overflow is not: re-sending the same
+    prompt cannot succeed, and appending the failure to history makes the context
+    that just overflowed strictly larger. The caller must shrink the context
+    before retrying, so it needs to tell the two apart.
+    """
+
+
+# Wire tag carried on a host `llm` service failure envelope to name a context
+# overflow, so the guest-side proxy can rebuild the typed error after the
+# exception has been flattened to a string by the host-service boundary. A host
+# predating this tag simply omits it, which reads as `RUNTIME_ERROR_KIND`.
+CONTEXT_OVERFLOW_ERROR_KIND = "context_overflow"
+RUNTIME_ERROR_KIND = "runtime"
+
+
 class LLMRuntime(Protocol):
     """Minimal runtime contract for agent-facing LLM backends."""
 

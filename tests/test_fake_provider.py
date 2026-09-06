@@ -16,6 +16,7 @@ import litellm
 import pytest
 
 from agent.llm import ONE_DECISION_RULE, _exception_status_code
+from agent.llm_types import LLMContextOverflowError, LLMRuntimeError
 from tests.fake_provider import (
     FakeProviderServer,
     ProviderResponse,
@@ -149,10 +150,14 @@ def test_context_overflow_surfaces_as_context_window_exceeded(
 ) -> None:
     fake_provider.script([overflow_error()])
 
-    with pytest.raises(litellm.ContextWindowExceededError) as excinfo:
+    with pytest.raises(LLMContextOverflowError) as excinfo:
         fake_provider.client().complete(_messages(), ACTION_SCHEMA)
 
-    assert _exception_status_code(excinfo.value) == 400
+    # The provider exception is wrapped, not swallowed: it stays reachable as the
+    # cause, so the 400 and the provider's own wording remain diagnosable.
+    cause = excinfo.value.__cause__
+    assert isinstance(cause, litellm.ContextWindowExceededError)
+    assert _exception_status_code(cause) == 400
     assert "maximum context length" in str(excinfo.value)
 
 
@@ -240,8 +245,11 @@ def test_exhausted_script_fails_the_call_and_is_recorded_as_a_server_error(
 ) -> None:
     fake_provider.script([])
 
-    with pytest.raises(litellm.InternalServerError):
+    with pytest.raises(LLMRuntimeError) as excinfo:
         fake_provider.client().complete(_messages())
+
+    assert not isinstance(excinfo.value, LLMContextOverflowError)
+    assert isinstance(excinfo.value.__cause__, litellm.InternalServerError)
 
     assert fake_provider.errors
     assert "script exhausted" in fake_provider.errors[0]

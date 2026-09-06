@@ -17,7 +17,13 @@ from typing import Any, Protocol
 
 from agent.broker_client import BrokerClient, HostServiceError
 from agent.llm_proxy import LLMProxyRuntime
-from agent.llm_types import LLMResponse, LLMRuntime, LLMRuntimeError, ToolCall
+from agent.llm_types import (
+    LLMContextOverflowError,
+    LLMResponse,
+    LLMRuntime,
+    LLMRuntimeError,
+    ToolCall,
+)
 from agent.skills import Skills, SkillsError
 from agent.tools import ToolResult, Tools, wrap_external_data
 from agent.transport import DEFAULT_MAX_FRAME_BYTES, VsockTransport
@@ -196,6 +202,35 @@ class AgentError(RuntimeError):
     """Raised for invalid runtime events/configuration."""
 
 
+class ContextOverflowError(AgentError):
+    """Raised when the context still overflows after one forced compaction.
+
+    Terminal by construction. Compacting again would only shed more of the run
+    for a prompt that is too large for reasons compaction cannot reach, and
+    retrying without compacting is the livelock this recovery exists to remove.
+    """
+
+
+# Final reply for a task stopped by an unrecoverable overflow. Deliberately
+# distinct from every other failure reply so an operator can tell "the context
+# would not fit" apart from a model or tool failure at a glance.
+CONTEXT_OVERFLOW_REPLY = (
+    "Context overflow persisted after compaction; the task was stopped rather "
+    "than retried indefinitely."
+)
+
+# Status shown to the user between the overflow and the retry, so a run that
+# suddenly loses detail from its history has a visible reason.
+OVERFLOW_COMPACTION_STATUS = (
+    "The model context overflowed. Compacting the run history and retrying this "
+    "turn once."
+)
+
+# Events kept raw by a forced compaction. The immediately preceding turns are
+# what the next decision reasons from; everything older folds into the summary.
+_OVERFLOW_RAW_TAIL_EVENTS = 2
+
+
 class AgentTransport(Protocol):
     """Transport contract required by Agent."""
 
@@ -307,6 +342,9 @@ class Agent:
         self._llm = llm_runtime or _build_default_llm_runtime(self._require_llm_config())
         self._history_summary: str | None = None
         self._history_summarized_count = 0
+        # One forced compaction per task. A subagent is a separate Agent instance,
+        # so a child gets its own budget rather than inheriting a spent one.
+        self._overflow_recovery_attempted = False
         # Important: do not call broker-backed _load_integrations() here.
         # In Fire mode, BrokerClient._call_fire() reads from the same transport
         # used for host task delivery; doing this before run_forever() can race
@@ -379,6 +417,7 @@ class Agent:
         self._integrations = self._load_integrations()
         self._history_summary = None
         self._history_summarized_count = 0
+        self._overflow_recovery_attempted = False
 
         history, plan = self._resume_context(task_event)
         try:
@@ -395,6 +434,16 @@ class Agent:
                 plan=plan,
                 history=history,
             )
+        except ContextOverflowError as exc:
+            # Caught ahead of the AgentError clause below: an overflow is not a
+            # malformed decision, so it must not be reported as one.
+            self._emit_context_overflow_done(
+                goal=goal,
+                plan=plan,
+                history=history,
+                error=exc,
+            )
+            return
         except AgentError as exc:
             error_event = self._emit_decision_parse_error(exc)
             history.append(error_event)
@@ -411,49 +460,61 @@ class Agent:
 
         # Strict Inspect -> Choose -> Act -> Observe -> Repeat loop.
         # Exactly one model-issued structured decision is required per turn.
-        for iteration in range(self._max_iterations):
-            LOGGER.info(
-                "execution iteration %d/%d rss=%s",
-                iteration + 1,
-                self._max_iterations,
-                _format_self_rss(),
-            )
-            if self._deadline is not None and time.monotonic() >= self._deadline:
-                # Time budget reached at an iteration boundary (a subagent timeout).
-                # Return without a done event; the caller (SubagentRunner) maps a
-                # missing done to a timeout. No effect for parent agents, which run
-                # with no task_timeout_seconds.
-                return
-            decision = self._choose_next_decision(
+        try:
+            for iteration in range(self._max_iterations):
+                LOGGER.info(
+                    "execution iteration %d/%d rss=%s",
+                    iteration + 1,
+                    self._max_iterations,
+                    _format_self_rss(),
+                )
+                if self._deadline is not None and time.monotonic() >= self._deadline:
+                    # Time budget reached at an iteration boundary (a subagent
+                    # timeout). Return without a done event; the caller
+                    # (SubagentRunner) maps a missing done to a timeout. No effect
+                    # for parent agents, which run with no task_timeout_seconds.
+                    return
+                decision = self._choose_next_decision(
+                    goal=goal,
+                    plan=plan,
+                    history=history,
+                    activated_skills=activated_skills,
+                )
+                if decision is None:
+                    continue
+
+                LOGGER.info("decision tool=%s", decision.tool)
+                outcome = self._act_on_decision(
+                    decision=decision,
+                    goal=goal,
+                    approval_mode=approval_mode,
+                    current_plan=plan,
+                    activated_skills=activated_skills,
+                    history=history,
+                )
+                plan = outcome["plan"]
+                if outcome.get("replanned"):
+                    plan = self._normalize_plan(plan, goal=goal)
+                    plan, activated_skills = self._activate_referenced_skills(
+                        goal=goal,
+                        approval_mode=approval_mode,
+                        plan=plan,
+                        history=history,
+                    )
+                self._observe(history=history, observation=outcome["observation"])
+                if outcome["done"]:
+                    return
+        except ContextOverflowError as exc:
+            # An overflow compaction could not fix ends the task here with its own
+            # reply, rather than falling through to _run_task_guarded's opaque
+            # "Internal error" net.
+            self._emit_context_overflow_done(
                 goal=goal,
                 plan=plan,
                 history=history,
-                activated_skills=activated_skills,
+                error=exc,
             )
-            if decision is None:
-                continue
-
-            LOGGER.info("decision tool=%s", decision.tool)
-            outcome = self._act_on_decision(
-                decision=decision,
-                goal=goal,
-                approval_mode=approval_mode,
-                current_plan=plan,
-                activated_skills=activated_skills,
-                history=history,
-            )
-            plan = outcome["plan"]
-            if outcome.get("replanned"):
-                plan = self._normalize_plan(plan, goal=goal)
-                plan, activated_skills = self._activate_referenced_skills(
-                    goal=goal,
-                    approval_mode=approval_mode,
-                    plan=plan,
-                    history=history,
-                )
-            self._observe(history=history, observation=outcome["observation"])
-            if outcome["done"]:
-                return
+            return
 
         self._send(
             {
@@ -520,6 +581,14 @@ class Agent:
             try:
                 plan = self._generate_plan(goal=goal, feedback=feedback)
                 llm_runtime_error_count = 0
+            except LLMContextOverflowError as exc:
+                # Ordered before the LLMRuntimeError clause it subclasses. Planning
+                # has no failed turn to discard, but the history it replans over is
+                # what overflowed, so the same compact-once rule applies; a second
+                # overflow (or nothing left to compact) raises ContextOverflowError,
+                # which is not an LLMRuntimeError and so leaves this loop.
+                self._begin_overflow_recovery(exc, history=history or [])
+                continue
             except LLMRuntimeError as exc:
                 observation = self._emit_llm_runtime_error(exc)
                 if history is not None:
@@ -654,19 +723,102 @@ class Agent:
         history: list[dict[str, Any]],
         activated_skills: dict[str, dict[str, Any]],
     ) -> ToolCall | None:
+        """Ask the model for one decision, recovering once from a context overflow.
+
+        The overflow retry happens here, inside a single turn, rather than by
+        returning ``None`` and letting the caller loop again. That keeps the
+        recovery off the ``max_iterations`` budget -- an overflow must not cost
+        the run a turn it never got a decision from -- and keeps the cause logged
+        immediately before the retry it explains.
+        """
+        retried = False
+        while True:
+            try:
+                return self._execution_decision(
+                    goal=goal,
+                    plan=plan,
+                    history=history,
+                    activated_skills=activated_skills,
+                )
+            except LLMContextOverflowError as exc:
+                # Ordered before the LLMRuntimeError clause it subclasses. Nothing
+                # from the failed attempt reaches `history`: it produced no
+                # observation, and recording it would grow the very context that
+                # just overflowed -- the livelock this recovery removes.
+                if retried:
+                    raise ContextOverflowError(CONTEXT_OVERFLOW_REPLY) from exc
+                self._begin_overflow_recovery(exc, history=history)
+                retried = True
+            except LLMRuntimeError as exc:
+                history.append(self._emit_llm_runtime_error(exc))
+                return None
+            except AgentError as exc:
+                history.append(self._emit_decision_parse_error(exc))
+                return None
+
+    def _begin_overflow_recovery(
+        self,
+        error: LLMContextOverflowError,
+        *,
+        history: list[dict[str, Any]],
+    ) -> None:
+        """Force one compaction so the overflowing call can be retried once.
+
+        Raises :class:`ContextOverflowError` -- the terminal case -- when this task
+        has already spent its one recovery, when there is nothing left to fold
+        into the summary, or when the summarization call itself fails. Each of
+        those means the next attempt would send a context no smaller than the one
+        that was just rejected.
+        """
+        if self._overflow_recovery_attempted:
+            raise ContextOverflowError(CONTEXT_OVERFLOW_REPLY) from error
+        self._overflow_recovery_attempted = True
+        LOGGER.warning("context overflow; compacting history to retry once: %s", error)
         try:
-            return self._execution_decision(
+            compacted = self._compact_history_for_overflow(history)
+        except LLMRuntimeError as exc:
+            # Includes an overflow on the summarization call itself: the chunk to
+            # fold is already too large, so there is no smaller prompt to try.
+            raise ContextOverflowError(CONTEXT_OVERFLOW_REPLY) from exc
+        if not compacted:
+            raise ContextOverflowError(CONTEXT_OVERFLOW_REPLY) from error
+        self._send(
+            {"type": "message", "role": "status", "content": OVERFLOW_COMPACTION_STATUS}
+        )
+
+    def _compact_history_for_overflow(self, history: list[dict[str, Any]]) -> bool:
+        """Fold all but a short raw tail of ``history`` into the summary.
+
+        Returns whether anything was folded. ``False`` means the history is empty
+        or already summarized down to its tail, so compaction has nothing left to
+        give and the caller must treat the overflow as terminal.
+        """
+        cutoff = len(history) - min(_OVERFLOW_RAW_TAIL_EVENTS, len(history))
+        if cutoff <= self._history_summarized_count:
+            return False
+        self._summarize_history(history[self._history_summarized_count : cutoff])
+        self._history_summarized_count = cutoff
+        return True
+
+    def _emit_context_overflow_done(
+        self,
+        *,
+        goal: str,
+        plan: Any,
+        history: list[dict[str, Any]],
+        error: ContextOverflowError,
+    ) -> None:
+        """End the task on an overflow that compaction could not fix."""
+        LOGGER.warning("context overflow was not recoverable: %s", error)
+        self._send(
+            self._build_done_event(
                 goal=goal,
                 plan=plan,
                 history=history,
-                activated_skills=activated_skills,
+                success=False,
+                reply=str(error),
             )
-        except LLMRuntimeError as exc:
-            history.append(self._emit_llm_runtime_error(exc))
-            return None
-        except AgentError as exc:
-            history.append(self._emit_decision_parse_error(exc))
-            return None
+        )
 
     def _emit_llm_runtime_error(self, error: LLMRuntimeError) -> dict[str, Any]:
         error_result = ToolResult(exit_code=1, stdout="", stderr=error.message)
@@ -1367,15 +1519,23 @@ class Agent:
             return messages
 
     def _recent_history(self, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Return recent history and update summary when threshold is exceeded."""
-        if len(history) <= self._summary_threshold:
-            return history
+        """Return the raw tail of history, folding anything older into the summary.
 
-        cutoff = len(history) - self._summary_threshold
-        if cutoff > self._history_summarized_count:
-            self._summarize_history(history[:cutoff])
-            self._history_summarized_count = cutoff
-        return history[cutoff:]
+        Two cutoffs compete for where the tail starts: the rolling
+        ``summary_threshold`` cutoff, and ``_history_summarized_count``, which a
+        forced compaction (overflow recovery) can push further forward. The later
+        of the two wins, so an event already represented in the summary is never
+        also handed back raw -- including when the history is shorter than
+        ``summary_threshold``, which is exactly the state a forced compaction
+        leaves behind. Only the events between the two cutoffs are ever sent to be
+        summarized, so a forced compaction is not repeated by the retry that
+        follows it.
+        """
+        threshold_cutoff = max(0, len(history) - self._summary_threshold)
+        if threshold_cutoff > self._history_summarized_count:
+            self._summarize_history(history[self._history_summarized_count : threshold_cutoff])
+            self._history_summarized_count = threshold_cutoff
+        return history[max(threshold_cutoff, self._history_summarized_count) :]
 
     def _summarize_history(self, chunk: list[dict[str, Any]]) -> None:
         llm = self._require_llm()

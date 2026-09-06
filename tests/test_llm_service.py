@@ -7,7 +7,14 @@ from typing import Any
 import pytest
 
 from agent.broker_client import BrokerClient
-from agent.llm_types import LLMResponse, ToolCall
+from agent.llm_types import (
+    CONTEXT_OVERFLOW_ERROR_KIND,
+    RUNTIME_ERROR_KIND,
+    LLMContextOverflowError,
+    LLMResponse,
+    LLMRuntimeError,
+    ToolCall,
+)
 from agent.transport import DEFAULT_MAX_FRAME_BYTES
 from sandbox.host_services import HostServiceServer
 from sandbox.llm_service import DEFAULT_LLM_MAX_REQUEST_BYTES, LLMService
@@ -208,3 +215,64 @@ def test_frame_cap_exceeds_llm_request_cap() -> None:
     its JSON event envelope.
     """
     assert DEFAULT_MAX_FRAME_BYTES > DEFAULT_LLM_MAX_REQUEST_BYTES
+
+
+def test_llm_service_tags_a_context_overflow_on_the_failure_envelope() -> None:
+    """The guest cannot tell an overflow from any other failure without this tag.
+
+    Crossing the host-service boundary flattens the exception to a string, so
+    ``error_kind`` is the one bit that lets the guest loop choose compact-and-retry
+    over observe-and-continue.
+    """
+    fake = FakeLLMClient()
+    fake.fail_with = LLMContextOverflowError("maximum context length is 8192 tokens")
+    service = LLMService(_config(), llm_client=fake)
+
+    result = service.handle(
+        {"action": "complete", "messages": [{"role": "user", "content": "hi"}]}
+    )
+
+    assert result["success"] is False
+    assert result["error_kind"] == CONTEXT_OVERFLOW_ERROR_KIND
+    assert "maximum context length" in str(result["error"])
+
+
+def test_llm_service_tags_every_other_failure_as_a_generic_runtime_error() -> None:
+    fake = FakeLLMClient()
+    fake.fail_with = LLMRuntimeError("upstream exploded")
+    service = LLMService(_config(), llm_client=fake)
+
+    result = service.handle(
+        {"action": "complete", "messages": [{"role": "user", "content": "hi"}]}
+    )
+
+    assert result["success"] is False
+    assert result["error_kind"] == RUNTIME_ERROR_KIND
+
+
+def test_llm_service_tags_rejected_requests_as_generic_runtime_errors() -> None:
+    # A failure raised by the service itself rather than by the runtime still
+    # carries a kind, so the guest never has to treat a missing key as ambiguous.
+    service = LLMService(_config(max_request_bytes=90), llm_client=FakeLLMClient())
+
+    result = service.handle(
+        {"action": "complete", "messages": [{"role": "user", "content": "x" * 200}]}
+    )
+
+    assert result["success"] is False
+    assert result["error_kind"] == RUNTIME_ERROR_KIND
+
+
+def test_llm_service_overflow_error_text_is_still_redacted() -> None:
+    key = "sk-secret-sentinel"
+    fake = FakeLLMClient()
+    fake.fail_with = LLMContextOverflowError(f"context window exceeded for {key}")
+    service = LLMService(_config(api_key=key), llm_client=fake)
+
+    result = service.handle(
+        {"action": "complete", "messages": [{"role": "user", "content": "hi"}]}
+    )
+
+    assert result["error_kind"] == CONTEXT_OVERFLOW_ERROR_KIND
+    assert key not in str(result)
+    assert "[REDACTED]" in str(result["error"])

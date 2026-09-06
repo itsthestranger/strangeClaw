@@ -8,9 +8,11 @@ import re
 import sys
 from typing import Any
 
+import litellm
 import pytest
 
-from agent.llm import LLMClient
+from agent.llm import LLMClient, classify_provider_error
+from agent.llm_types import LLMContextOverflowError, LLMRuntimeError
 
 ACTION_SCHEMA = {
     "type": "object",
@@ -1153,3 +1155,129 @@ def test_structured_output_mode_must_be_valid() -> None:
 def test_native_tool_choice_must_be_valid() -> None:
     with pytest.raises(ValueError, match="native_tool_choice"):
         LLMClient(model="x", api_key="y", native_tool_choice="bad-value")
+
+
+# -- provider error classification (K1.5) ---------------------------------
+#
+# A context-window rejection is the one provider failure the agent loop can act
+# on -- it must compact before retrying -- so `complete` has to name it as its
+# own type instead of letting a raw provider exception escape. `classify_provider_error`
+# is the pure half of that, testable without issuing a request.
+
+
+def _overflow_exception(message: str) -> litellm.ContextWindowExceededError:
+    return litellm.ContextWindowExceededError(
+        message=message,
+        model="fake-model",
+        llm_provider="openai",
+    )
+
+
+def _bad_request(message: str) -> litellm.BadRequestError:
+    return litellm.BadRequestError(
+        message=message,
+        model="fake-model",
+        llm_provider="openai",
+    )
+
+
+def test_classify_provider_error_recognizes_the_litellm_overflow_class() -> None:
+    exc = _overflow_exception("anything at all")
+
+    assert classify_provider_error(exc) is LLMContextOverflowError
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "Error code: 400 - context_length_exceeded",
+        "This model's maximum context length is 8192 tokens",
+        "Requested tokens exceed the context window for this model",
+        "prompt is too long: 210000 tokens > 200000 maximum",
+        "Too many tokens in the request",
+        "input length and max_tokens exceed context limit",
+        "Input exceeds the model's max input tokens",
+    ],
+)
+def test_classify_provider_error_recognizes_overflow_message_patterns(message: str) -> None:
+    # Providers disagree on wording and only some set a machine-readable code,
+    # so a plain BadRequestError must still be read as an overflow by its text.
+    assert classify_provider_error(_bad_request(message)) is LLMContextOverflowError
+
+
+@pytest.mark.parametrize(
+    "message",
+    ["MAXIMUM CONTEXT LENGTH is 8192 tokens", "Context_Length_Exceeded"],
+)
+def test_classify_provider_error_matches_overflow_patterns_case_insensitively(
+    message: str,
+) -> None:
+    assert classify_provider_error(_bad_request(message)) is LLMContextOverflowError
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        _bad_request("invalid tool_choice value for this model"),
+        litellm.InternalServerError(
+            message="upstream exploded",
+            model="fake-model",
+            llm_provider="openai",
+        ),
+        RuntimeError("This model's maximum context length is 8192 tokens"),
+    ],
+    ids=["unrelated-bad-request", "server-error", "non-provider-exception"],
+)
+def test_classify_provider_error_treats_anything_unrecognized_as_non_overflow(
+    exc: Exception,
+) -> None:
+    # Deliberate: a false "overflow" would discard run history to fix a problem
+    # compaction cannot fix. Even an overflow-shaped message on an exception that
+    # did not come from the provider's error hierarchy stays generic.
+    assert classify_provider_error(exc) is LLMRuntimeError
+
+
+def test_complete_wraps_a_context_window_rejection(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_completion(**_: Any) -> dict[str, Any]:
+        raise _overflow_exception("This model's maximum context length is 8192 tokens")
+
+    monkeypatch.setattr("agent.llm.litellm.completion", fake_completion)
+
+    with pytest.raises(LLMContextOverflowError) as excinfo:
+        LLMClient(model="openai/fake-model", api_key="k").complete(
+            messages=[{"role": "user", "content": "hi"}],
+        )
+
+    assert "maximum context length" in str(excinfo.value)
+    assert isinstance(excinfo.value.__cause__, litellm.ContextWindowExceededError)
+
+
+@pytest.mark.parametrize(
+    "raised",
+    [
+        litellm.APIError(
+            status_code=500,
+            message="upstream exploded",
+            model="fake-model",
+            llm_provider="openai",
+        ),
+        RuntimeError("socket closed"),
+    ],
+    ids=["provider-api-error", "arbitrary-exception"],
+)
+def test_complete_wraps_every_other_provider_failure_as_a_runtime_error(
+    monkeypatch: pytest.MonkeyPatch,
+    raised: Exception,
+) -> None:
+    def fake_completion(**_: Any) -> dict[str, Any]:
+        raise raised
+
+    monkeypatch.setattr("agent.llm.litellm.completion", fake_completion)
+
+    with pytest.raises(LLMRuntimeError) as excinfo:
+        LLMClient(model="openai/fake-model", api_key="k").complete(
+            messages=[{"role": "user", "content": "hi"}],
+        )
+
+    assert not isinstance(excinfo.value, LLMContextOverflowError)
+    assert excinfo.value.__cause__ is raised

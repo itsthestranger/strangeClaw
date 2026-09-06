@@ -7,7 +7,12 @@ from typing import Any
 
 import litellm
 
-from agent.llm_types import LLMResponse, ToolCall
+from agent.llm_types import (
+    LLMContextOverflowError,
+    LLMResponse,
+    LLMRuntimeError,
+    ToolCall,
+)
 
 # Appended to every rejection reason so the model is told the rule it broke, not
 # just the symptom. The one-decision-per-turn invariant itself never relaxes.
@@ -16,6 +21,19 @@ ONE_DECISION_RULE = "Emit exactly one structured decision per turn."
 # Longest fragment of a model-authored payload echoed back inside a rejection
 # reason. Long enough to be recognisable, short enough not to flood the prompt.
 _REASON_PREVIEW_LIMIT = 160
+
+# Lower-cased fragments that identify a context-window rejection in a provider
+# error message. Providers disagree on wording and only some of them set a
+# machine-readable code, so message matching is the portable half of the test.
+_CONTEXT_OVERFLOW_PATTERNS: tuple[str, ...] = (
+    "context_length_exceeded",
+    "maximum context length",
+    "context window",
+    "prompt is too long",
+    "too many tokens",
+    "input length",
+    "exceeds the model's max",
+)
 
 
 class LLMClient:
@@ -152,7 +170,14 @@ class LLMClient:
                     action_schema,
                 )
 
-        response = litellm.completion(**completion_kwargs)
+        try:
+            response = litellm.completion(**completion_kwargs)
+        except Exception as exc:
+            # Every provider failure leaves as one of our own runtime errors, so
+            # the agent loop has a single exception vocabulary to dispatch on and
+            # a raw provider exception can never escape to the generic
+            # internal-error handler.
+            raise classify_provider_error(exc)(str(exc)) from exc
         text = _extract_text(response)
         usage = _extract_usage(response)
         action: ToolCall | None = None
@@ -235,6 +260,27 @@ class LLMClient:
             )
         except Exception:
             return _heuristic_token_count(messages)
+
+
+def classify_provider_error(exc: BaseException) -> type[LLMRuntimeError]:
+    """Return the runtime-error class that describes a provider exception.
+
+    Only a context-window rejection gets its own class, because it is the only
+    provider failure the loop can act on: it must compact before retrying. An
+    error this function does not recognise is deliberately reported as a plain
+    ``LLMRuntimeError`` -- a false "overflow" would throw away run history to fix
+    a problem compaction cannot fix, which is worse than retrying once more.
+
+    Pure and provider-object-free apart from the ``isinstance`` checks, so the
+    classification is unit-testable without issuing a request.
+    """
+    if isinstance(exc, litellm.ContextWindowExceededError):
+        return LLMContextOverflowError
+    if isinstance(exc, litellm.BadRequestError | litellm.APIError):
+        message = str(exc).lower()
+        if any(pattern in message for pattern in _CONTEXT_OVERFLOW_PATTERNS):
+            return LLMContextOverflowError
+    return LLMRuntimeError
 
 
 def _extract_text(response: Any) -> str:

@@ -9,7 +9,12 @@ import pytest
 
 from agent.broker_client import BrokerClient, HostServiceError
 from agent.llm_proxy import LLMProxyRuntime
-from agent.llm_types import LLMRuntimeError
+from agent.llm_types import (
+    CONTEXT_OVERFLOW_ERROR_KIND,
+    RUNTIME_ERROR_KIND,
+    LLMContextOverflowError,
+    LLMRuntimeError,
+)
 
 
 class _FakeClient:
@@ -180,3 +185,81 @@ def test_llm_proxy_rejects_non_string_action_error() -> None:
 
     with pytest.raises(LLMRuntimeError, match="action_error must be a string"):
         runtime.complete([])
+
+
+def test_llm_proxy_maps_a_context_overflow_envelope_back_to_the_typed_error() -> None:
+    """The classification the host made must survive the envelope round trip.
+
+    Without this the guest loop sees a plain ``LLMRuntimeError``, records it as an
+    observation, and retries with a context that is now larger -- the livelock
+    K1.5 removes.
+    """
+    runtime = LLMProxyRuntime(
+        cast(
+            BrokerClient,
+            _FakeClient(
+                lambda _service, _payload: {
+                    "success": False,
+                    "error": "maximum context length is 8192 tokens",
+                    "error_kind": CONTEXT_OVERFLOW_ERROR_KIND,
+                }
+            ),
+        )
+    )
+
+    with pytest.raises(LLMContextOverflowError, match="maximum context length"):
+        runtime.complete([])
+
+
+def test_llm_proxy_keeps_a_generic_failure_generic() -> None:
+    runtime = LLMProxyRuntime(
+        cast(
+            BrokerClient,
+            _FakeClient(
+                lambda _service, _payload: {
+                    "success": False,
+                    "error": "upstream exploded",
+                    "error_kind": RUNTIME_ERROR_KIND,
+                }
+            ),
+        )
+    )
+
+    with pytest.raises(LLMRuntimeError) as excinfo:
+        runtime.complete([])
+
+    assert not isinstance(excinfo.value, LLMContextOverflowError)
+
+
+def test_llm_proxy_tolerates_a_host_that_sends_no_error_kind() -> None:
+    # Version skew: a host predating the tag omits it, which must read as the
+    # generic runtime failure it did before overflow recovery existed.
+    runtime = LLMProxyRuntime(
+        cast(
+            BrokerClient,
+            _FakeClient(lambda _service, _payload: {"success": False, "error": "legacy host"}),
+        )
+    )
+
+    with pytest.raises(LLMRuntimeError, match="legacy host") as excinfo:
+        runtime.complete([])
+
+    assert not isinstance(excinfo.value, LLMContextOverflowError)
+
+
+def test_llm_proxy_count_tokens_failure_carries_the_same_classification() -> None:
+    runtime = LLMProxyRuntime(
+        cast(
+            BrokerClient,
+            _FakeClient(
+                lambda _service, _payload: {
+                    "success": False,
+                    "error": "context window exceeded",
+                    "error_kind": CONTEXT_OVERFLOW_ERROR_KIND,
+                }
+            ),
+        )
+    )
+
+    with pytest.raises(LLMContextOverflowError):
+        runtime.count_tokens([])

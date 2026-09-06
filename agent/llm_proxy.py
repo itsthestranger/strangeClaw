@@ -5,7 +5,13 @@ from __future__ import annotations
 from typing import Any
 
 from agent.broker_client import BrokerClient, HostServiceError
-from agent.llm_types import LLMResponse, LLMRuntimeError, ToolCall
+from agent.llm_types import (
+    CONTEXT_OVERFLOW_ERROR_KIND,
+    LLMContextOverflowError,
+    LLMResponse,
+    LLMRuntimeError,
+    ToolCall,
+)
 
 
 class LLMProxyRuntime:
@@ -33,7 +39,7 @@ class LLMProxyRuntime:
 
         success = response.get("success")
         if success is False:
-            raise LLMRuntimeError(str(response.get("error", "llm complete failed")))
+            raise _failure_error(response, "llm complete failed")
         if success is not True:
             raise LLMRuntimeError("llm complete response missing success envelope")
         return LLMResponse(
@@ -54,13 +60,28 @@ class LLMProxyRuntime:
 
         success = response.get("success")
         if success is False:
-            raise LLMRuntimeError(str(response.get("error", "llm count_tokens failed")))
+            raise _failure_error(response, "llm count_tokens failed")
         if success is not True:
             raise LLMRuntimeError("llm count_tokens response missing success envelope")
         tokens = response.get("tokens")
         if not isinstance(tokens, int):
             raise LLMRuntimeError("llm count_tokens response missing integer tokens")
         return tokens
+
+
+def _failure_error(response: dict[str, Any], fallback: str) -> LLMRuntimeError:
+    """Rebuild a host failure envelope as the typed error the guest dispatches on.
+
+    Fire's guest loop must distinguish a context overflow (compact, retry once)
+    from any other runtime failure (observe and continue), and the host-service
+    boundary has already flattened the original exception to a string. A host
+    predating ``error_kind`` omits it, which reads as a generic runtime failure --
+    the behaviour that existed before overflow recovery.
+    """
+    message = str(response.get("error", fallback))
+    if response.get("error_kind") == CONTEXT_OVERFLOW_ERROR_KIND:
+        return LLMContextOverflowError(message)
+    return LLMRuntimeError(message)
 
 
 def _deserialize_action_error(value: Any) -> str | None:

@@ -7,7 +7,13 @@ import logging
 from typing import Any, TypeGuard, cast
 
 from agent.llm import LLMClient
-from agent.llm_types import LLMRuntime, ToolCall
+from agent.llm_types import (
+    CONTEXT_OVERFLOW_ERROR_KIND,
+    RUNTIME_ERROR_KIND,
+    LLMContextOverflowError,
+    LLMRuntime,
+    ToolCall,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -53,7 +59,7 @@ class LLMService:
         except Exception as exc:
             error = self._redact(str(exc))
             LOGGER.warning("LLM service request failed: %s", error)
-            return self._failure(error)
+            return self._failure(error, kind=_error_kind(exc))
 
     def _handle_complete(self, payload: dict[str, Any]) -> dict[str, Any]:
         messages = payload.get("messages")
@@ -84,13 +90,28 @@ class LLMService:
 
         return {"success": True, "tokens": self._llm.count_tokens(messages)}
 
-    def _failure(self, error: str) -> dict[str, Any]:
-        return {"success": False, "error": self._redact(error)}
+    def _failure(self, error: str, *, kind: str = RUNTIME_ERROR_KIND) -> dict[str, Any]:
+        """Build a failure envelope, naming the failure class alongside its text.
+
+        Crossing the host-service boundary flattens an exception to a string, so
+        the guest would otherwise have to pattern-match the host's prose to tell a
+        context overflow from any other failure. ``error_kind`` carries that one
+        bit explicitly. This is the free-form ``payload`` of a `broker_response`,
+        whose nested keys the protocol does not close, so no event-schema change
+        is involved.
+        """
+        return {"success": False, "error": self._redact(error), "error_kind": kind}
 
     def _redact(self, text: str) -> str:
         if not self._api_key:
             return text
         return text.replace(self._api_key, "[REDACTED]")
+
+
+def _error_kind(exc: BaseException) -> str:
+    if isinstance(exc, LLMContextOverflowError):
+        return CONTEXT_OVERFLOW_ERROR_KIND
+    return RUNTIME_ERROR_KIND
 
 
 def _llm_config(config: dict[str, Any]) -> dict[str, Any]:

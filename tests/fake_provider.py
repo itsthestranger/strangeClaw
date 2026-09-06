@@ -18,9 +18,10 @@ A test scripts the responses the server hands back. A script entry is either a
 static :class:`ProviderResponse` or a callable that receives the outgoing
 request and may assert on it or branch on how many calls have been made.
 
-Note that ``LLMClient.complete`` deliberately does not wrap provider exceptions
-into ``LLMRuntimeError``; they propagate raw, so tests assert on the concrete
-litellm exception classes.
+Note that ``LLMClient.complete`` wraps every provider exception into one of our
+own runtime errors -- ``LLMContextOverflowError`` for a context-window rejection,
+``LLMRuntimeError`` for anything else -- with the litellm exception chained as
+``__cause__``. Tests assert on those classes, not on the concrete litellm ones.
 """
 
 from __future__ import annotations
