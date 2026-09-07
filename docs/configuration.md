@@ -68,6 +68,59 @@ llm:
 In Fire mode, the guest calls the host-side LLM proxy. The guest does not need
 direct access to host loopback ports.
 
+### Provider Behaviour
+
+The remaining `llm` keys tune how the provider is called rather than which model
+answers:
+
+```yaml
+llm:
+  timeout_seconds: 60
+  max_retries: 2
+  structured_output: native
+  native_tool_choice: required
+  native_fallback_to_prompt: true
+  native_probe: true
+  provider_settings: {}
+```
+
+- `timeout_seconds`: per-request deadline handed to the provider.
+- `max_retries`: how many times a failed request is retried (LiteLLM's
+  `num_retries`).
+- `structured_output`: `native` asks for the action schema through the
+  provider's own tool/function calling; `prompt` always injects the schema into
+  the messages and parses the reply text. `prompt` is the portable fallback for
+  endpoints with no tool-calling support.
+- `native_tool_choice`: how firmly native mode asks for a call —
+  `forced_function`, `required`, `auto`, or `none`.
+- `native_probe`: when true, the first structured call probes the tool-choice
+  modes once per session and caches the one the endpoint accepts, so an
+  unsupported mode costs one failed request rather than one per turn.
+- `native_fallback_to_prompt`: what happens when no native mode works. True
+  falls back to schema-in-prompt; false surfaces the provider's error instead of
+  silently changing how the model is asked.
+- `provider_settings`: extra keyword arguments passed straight to LiteLLM.
+  Reserved names that the keys above already own (`model`, `api_key`,
+  `max_tokens`, `temperature`, `timeout`, `num_retries`) are rejected at load.
+
+## Context Window
+
+```yaml
+context:
+  token_budget: 4000
+  summary_threshold: 10
+```
+
+- `summary_threshold`: how many history events stay in the prompt verbatim.
+  Anything older is folded into the rolling summary, which is a sectioned
+  checkpoint (goal, constraints, progress, decisions, next steps, critical
+  context) updated in place rather than rewritten.
+- `token_budget`: the ceiling on an assembled prompt. When a prompt exceeds it,
+  the oldest raw events are dropped one at a time, then the summary, until it
+  fits. A context-length rejection from the provider forces one compaction and
+  exactly one retry; a second consecutive overflow fails the task rather than
+  looping.
+
 ## Tools
 
 Enable or disable tools in `config.yaml`:
@@ -376,6 +429,31 @@ ask the user. In this release
 subagents help with context economy and focus, not speed. See
 [Architecture](architecture.md#subagents) for the runtime model and guidance.
 
+## Coordinator
+
+```yaml
+coordinator:
+  max_active_sessions: 8
+```
+
+`max_active_sessions` caps how many sessions may be active at once across every
+adapter. In Fire mode an active session holds a running microVM, so this is the
+knob that bounds host memory and tap devices, not just bookkeeping.
+
+## Session Journal
+
+```yaml
+session_journal:
+  enabled: false
+  max_bytes: 1048576
+```
+
+When `enabled` is true, each session appends redacted events to an
+`events.jsonl` in its session directory. `max_bytes` is a hard cap per journal
+file: the oldest whole lines are dropped to stay under it, so the journal keeps
+the most recent events instead of growing without limit. Journal writes are
+fail-open — a write error never affects the run. Off by default.
+
 ## Host Services
 
 If `host_services` is omitted, strangeClaw defaults to:
@@ -411,6 +489,45 @@ value: `max_frame_bytes` is published to the guest through MMDS, so the two ends
 cannot diverge. A guest booted by a host that predates the key falls back to the
 built-in 4 MiB default.
 
+## Fire Mode
+
+The `firecracker` section is read only in `mode: fire`; see
+[Fire Mode](fire-mode.md) for the runtime picture.
+
+```yaml
+firecracker:
+  binary: /usr/local/bin/firecracker
+  kernel: ./firecracker/kernel/vmlinux
+  rootfs: ./firecracker/rootfs/agent.ext4
+  vcpu: 1
+  mem_mb: 512
+  host_iface: null
+  boot_timeout: 30
+  tap_subnet_base: "172.16.0.0"
+  log_export:
+    enabled: false
+    max_bytes: 32768
+  lifecycle_status_messages: true
+  session_idle_timeout_seconds: 1800
+```
+
+- `binary`, `kernel`, `rootfs`: paths to the Firecracker executable, the guest
+  kernel image, and the guest root filesystem built by
+  `scripts/build-fire-rootfs.sh`.
+- `vcpu`, `mem_mb`: per-VM CPU and memory allocation.
+- `host_iface`: the host network interface guest traffic is NATed out of.
+  `null` auto-detects it from the default route.
+- `boot_timeout`: seconds to wait for the guest's `agent_ready` before the
+  startup is treated as failed.
+- `tap_subnet_base`: base address for the per-VM tap subnets.
+- `log_export`: when `enabled`, a sanitized tail of the Firecracker runtime log
+  (at most `max_bytes`) is written into the session's outputs as a diagnostics
+  artifact.
+- `lifecycle_status_messages`: whether host-side sandbox start/teardown status
+  is surfaced in adapter output.
+- `session_idle_timeout_seconds`: idle VMs are stopped after this many seconds;
+  `0` disables reaping and keeps VMs until the process exits.
+
 ## Telegram
 
 1. Create a bot with `@BotFather` and copy the token.
@@ -436,6 +553,18 @@ built-in 4 MiB default.
 
 - Empty or missing: any Telegram chat can use the bot.
 - Non-empty: only listed chat IDs are allowed.
+
+Output caps bound what one task may upload back to a chat:
+
+```yaml
+telegram:
+  max_output_total_bytes: 52428800
+  max_output_file_bytes: 10485760
+```
+
+`max_output_file_bytes` is the per-file limit and `max_output_total_bytes` the
+limit across all files from one task. Files over either cap are skipped, and the
+chat gets one notice naming both limits in megabytes.
 
 ## Multiple Adapters
 

@@ -8,7 +8,7 @@ In **Fire mode**, the agent loop runs inside a Firecracker microVM with no host 
 
 > **Status:** Work in progress, not production-ready. It's a personal project, but a working one — Yolo mode, Fire mode, the request broker, and optional sequential subagents all run today.
 >
-> **Next up:** parallel subagents.
+> **Next up:** filesystem tools and background shell sessions.
 
 ## Why This Exists
 

@@ -2,6 +2,70 @@
 
 Pre-1.0 semantic versioning: minor versions may add features.
 
+## [0.3.0] - 2026-09-07
+
+### Added
+- Hermetic, keyless test runner: `test.sh` builds a temporary `~/.strangeclaw`
+  and refuses to run against the real one, so no test can read host secrets.
+- Provider-level LLM fake (`tests/fake_provider.py`): a loopback
+  OpenAI-compatible server a real `LLMClient` talks to, plus a `tests/regressions/`
+  layout with one file per defended behaviour.
+- Context-overflow recovery: a provider context-window rejection now forces one
+  compaction and exactly one retry inside the same iteration; a second overflow
+  ends the task instead of looping.
+- The history summary is a sectioned checkpoint (goal, constraints, progress,
+  decisions, next steps, critical context) with a preserve/add/update contract,
+  and is the resume contract a follow-up task reads.
+- `shell` gained `workdir`, `env`, and a per-call `max_output_chars`. Output is
+  head+tail truncated with a retrieval notice, and the full stream spills to
+  `<output_dir>/.logs/` for the model to `grep` in a later call.
+- `shell.max_output_chars` and `shell.env_denylist` config keys; the denylist
+  filters model-supplied `env` names against operator globs.
+- `runtime.timezone` config key and a `now` block (ISO timestamp, zone,
+  weekday) in every planning and execution prompt.
+- `agent/textextract.py`: stdlib-only HTML to text/markdown extraction, run in
+  the guest so the host still parses nothing.
+- `web_fetch` reading arguments `extract`, `offset`, `max_chars` and `find`,
+  with a three-entry guest-side page cache, so paging one document costs one
+  broker call. New `web_fetch.max_output_chars` ceiling.
+- `broker.public_policy.denied_hosts`: case-insensitive globs refused before
+  DNS resolution, defaulting to the metadata and split-horizon names.
+- `host_services.max_frame_bytes`, enforced identically by the host reader and
+  the guest transport and published to the guest through MMDS.
+- Guard tests for the rootfs `COPY` manifest and for `config.example.yaml` keys
+  being documented in `docs/configuration.md`; `docs/security-notes/K1.md`.
+
+### Changed
+- Subagents inherit the parent's `approval_mode` instead of a hardcoded `auto`,
+  and a child can never be more permissive than its parent.
+- `approval_mode` is documented as a plan-review affordance, not a security
+  control: it gates no tool call and no external effect.
+- SSRF-checked requests connect to the address that was validated, pinned per
+  redirect hop, with the original hostname kept for `Host`, SNI and certificate
+  verification. Pinning failures deny rather than fall back.
+- The `shell` tool builds its child environment from an explicit allowlist
+  (`PATH`, `HOME`, `LANG`, `TERM`, `TZ` plus `shell.env_passthrough`) instead of
+  inheriting the agent process environment.
+- Capability-tool schema descriptions state the return envelope, truncation and
+  retrieval behaviour, when not to use the tool, and the broker denial contract;
+  every parameter carries a description.
+- Event validation rejects unknown top-level keys per event type, replacing the
+  hand-written special case for a smuggled `llm` key on `task` events.
+- `context.max_output_chars` is deprecated: it warns and maps onto
+  `shell.max_output_chars` for one release.
+
+### Fixed
+- A failure event no longer overwrites a session's accumulated `state.json`
+  with an empty object.
+- A rejected multi-tool-call decision now tells the model why, in Fire mode as
+  well as Yolo — the reason is carried across the host-side LLM proxy.
+- Unbounded frame buffering on both ends of the vsock transport: a peer that
+  never sends a newline is dropped instead of growing the buffer.
+- `Coordinator.start_task` can express a failed start rather than always
+  returning `"started"`.
+- Configs that set only `llm_max_request_bytes` load again: `max_frame_bytes`
+  is derived from it instead of being rejected by the cross-field rule.
+
 ## [0.2.0] - 2026-06-26
 
 ### Added
