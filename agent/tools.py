@@ -471,12 +471,30 @@ class Tools:
     def _shell_schema() -> dict[str, Any]:
         return {
             "name": "shell",
-            "description": "Run a shell command and return stdout/stderr/exit code.",
+            "description": (
+                "Runs a bash command in the sandbox. Returns exit_code, stdout, and "
+                "stderr; when a stream is cut, also full_stdout_path/full_stderr_path. "
+                "Output beyond max_output_chars is shown as head+tail with the middle "
+                "dropped; read the rest from the spill path with another shell call "
+                "(e.g. sed -n). The command is killed after timeout_seconds (default "
+                "60s). Not for calls needing configured integration credentials — "
+                "shell never receives them; use http_request instead."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "command": {"type": "string"},
-                    "timeout_seconds": {"type": "number", "default": 60.0},
+                    "command": {
+                        "type": "string",
+                        "description": "The bash command to run.",
+                    },
+                    "timeout_seconds": {
+                        "type": "number",
+                        "default": 60.0,
+                        "description": (
+                            "Kill the command after this many seconds and return "
+                            "exit_code 124 with whatever output was captured."
+                        ),
+                    },
                     "workdir": {
                         "type": "string",
                         "description": (
@@ -514,11 +532,23 @@ class Tools:
     def _web_search_schema() -> dict[str, Any]:
         return {
             "name": "web_search",
-            "description": "Search the web and return normalized result snippets.",
+            "description": (
+                "Runs `query` against the configured search engine through the host "
+                "broker. On success, exit_code is 0 and stdout holds JSON between DATA "
+                "markers: {results: [{title, url, snippet}]}, capped at the configured "
+                "max_results with no paging — narrow the query for different "
+                "results. On failure, stdout holds the broker's error JSON; for "
+                "policy_denied, do not retry the same query — report reason, "
+                "requested_method, requested_url. Use web_fetch to read a page's "
+                "content."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string"},
+                    "query": {
+                        "type": "string",
+                        "description": "The search query text.",
+                    },
                 },
                 "required": ["query"],
                 "additionalProperties": False,
@@ -530,13 +560,21 @@ class Tools:
         return {
             "name": "web_fetch",
             "description": (
-                "Fetch a URL and return the HTTP response "
-                "(status, headers, decoded text body, truncation flag)."
+                "Fetches url with GET through the host broker. On success, "
+                "exit_code is 0 and stdout holds JSON between DATA markers: {status_code, "
+                "headers, body, truncated}; body is decoded text cut at a fixed "
+                "byte cap with no way to fetch the rest. On failure, stdout holds "
+                "the broker's error JSON; for policy_denied, do not retry the "
+                "same URL — report reason, requested_method, requested_url. Use "
+                "http_request for authenticated requests or other methods."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "url": {"type": "string"},
+                    "url": {
+                        "type": "string",
+                        "description": "The URL to fetch with GET.",
+                    },
                 },
                 "required": ["url"],
                 "additionalProperties": False,
@@ -546,12 +584,29 @@ class Tools:
     def _http_request_schema(self) -> dict[str, Any]:
         return {
             "name": "http_request",
-            "description": "Make structured HTTP requests and return status, headers, and body.",
+            "description": (
+                "Sends method/url (GET/POST/PUT/DELETE/PATCH) through the host "
+                "broker, injecting credentials for the named integration when "
+                "given. On success, exit_code is 0 and stdout holds JSON between DATA "
+                "markers: {status_code, headers, body, truncated}; body is decoded "
+                "text cut at a fixed byte cap with no way to fetch the rest. On "
+                "failure, stdout holds the broker's error JSON; for "
+                "policy_denied, do not retry unchanged — report reason, "
+                "requested_method, requested_url."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "method": {"type": "string"},
-                    "url": {"type": "string"},
+                    "method": {
+                        "type": "string",
+                        "description": (
+                            "HTTP method: one of GET, POST, PUT, DELETE, PATCH."
+                        ),
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "The target URL.",
+                    },
                     "integration": {
                         "type": ["string", "null"],
                         "description": (
@@ -559,8 +614,18 @@ class Tools:
                             "Omit only for unauthenticated GET requests to public URLs."
                         ),
                     },
-                    "headers": {"type": "object"},
-                    "body": {"type": ["string", "null"]},
+                    "headers": {
+                        "type": "object",
+                        "description": (
+                            "Extra request headers as string key/value pairs. Headers the "
+                            "named integration's policy protects (e.g. Authorization) are "
+                            "refused; use `integration` to have credentials injected."
+                        ),
+                    },
+                    "body": {
+                        "type": ["string", "null"],
+                        "description": "Request body as a string, or null for none.",
+                    },
                 },
                 "required": ["method", "url"],
                 "additionalProperties": False,

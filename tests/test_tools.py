@@ -724,3 +724,39 @@ def _unwrap_data(text: str) -> dict[str, Any]:
 
 def _wrapper_count(text: str) -> int:
     return text.count("--- BEGIN DATA ---")
+
+
+def test_capability_tool_schema_parameters_all_have_descriptions() -> None:
+    """Every parameter LiteLLM would forward to native tool calling is described."""
+    schemas = Tools(config={}).schema()
+
+    for tool_schema in schemas:
+        properties = tool_schema["parameters"]["properties"]
+        for param_name, param_schema in properties.items():
+            description = param_schema.get("description")
+            assert isinstance(description, str) and description.strip(), (
+                f"{tool_schema['name']}.{param_name} is missing a non-empty description"
+            )
+
+
+def test_capability_tool_descriptions_are_at_most_80_words() -> None:
+    """Tool descriptions sit in every execution turn's token budget (K1.8)."""
+    schemas = Tools(config={}).schema()
+
+    for tool_schema in schemas:
+        word_count = len(tool_schema["description"].split())
+        assert word_count <= 80, (
+            f"{tool_schema['name']} description is {word_count} words, over the 80 word cap"
+        )
+
+
+def test_capability_tool_schema_names_snapshot() -> None:
+    """The set of schema names `Tools.schema()` exposes is exactly the four builtins."""
+    schemas = Tools(config={}).schema()
+
+    assert {item["name"] for item in schemas} == {
+        "shell",
+        "web_search",
+        "web_fetch",
+        "http_request",
+    }
