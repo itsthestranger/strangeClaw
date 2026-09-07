@@ -789,6 +789,9 @@ def test_fire_sandbox_run_sends_task_after_agent_ready(tmp_path: Path) -> None:
         "max_frame_bytes": 4 * 1024 * 1024,
     }
     assert "llm_max_request_bytes" not in mmds_payload["config"]["host_services"]
+    # No `runtime` in this agent config, so the guest is told the safe default
+    # rather than nothing at all.
+    assert mmds_payload["config"]["runtime"] == {"timezone": "UTC"}
     assert "llm" not in mmds_payload["config"]
     assert "api_key" not in mmds_payload["config"]["web_search"]
     assert "credentials" not in mmds_payload["config"]
@@ -2946,3 +2949,26 @@ def test_host_and_guest_frame_caps_cannot_diverge(configured: int | None) -> Non
     guest_cap = _read_host_service_max_frame_bytes(sanitized)
 
     assert guest_cap == host_cap
+
+
+def test_mmds_sanitizer_forwards_a_configured_timezone() -> None:
+    agent_config = _agent_config(
+        model="openai/gpt-4.1-mini",
+        api_key="sk-host",
+        max_tokens=1024,
+        temperature=0.2,
+    )
+    agent_config["runtime"] = {"timezone": "Europe/Vienna"}
+
+    sanitized = _sanitize_agent_config_for_mmds(agent_config)
+
+    assert sanitized["runtime"] == {"timezone": "Europe/Vienna"}
+
+
+def test_llm_config_fallback_template_carries_a_runtime_timezone() -> None:
+    """The template path never reaches the sanitizer, so it must default too."""
+    template = _coerce_agent_config_template(
+        llm_config={"model": "m", "api_key": "k"}, agent_config=None
+    )
+
+    assert template["runtime"] == {"timezone": "UTC"}

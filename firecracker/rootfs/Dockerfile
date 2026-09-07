@@ -15,6 +15,7 @@ RUN apt-get update \
       iproute2 \
       software-properties-common \
       tini \
+      tzdata \
     && add-apt-repository -y ppa:deadsnakes/ppa \
     && apt-get update \
     && apt-get install -y --no-install-recommends \

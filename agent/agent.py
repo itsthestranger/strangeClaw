@@ -11,7 +11,9 @@ import re
 import sys
 import time
 import traceback
+import zoneinfo
 from dataclasses import asdict
+from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 from typing import Any, Protocol
 
@@ -33,6 +35,21 @@ from agent.transport import DEFAULT_MAX_FRAME_BYTES, VsockTransport
 # so the host can see how far the loop got before a silent guest death. Yolo
 # constructs `Agent` directly and never configures this, so it stays silent.
 LOGGER = logging.getLogger(__name__)
+
+# The guest falls back to UTC rather than failing when the host sent no zone
+# name, or one this rootfs's tz database cannot load.
+DEFAULT_TIMEZONE = "UTC"
+# Locale-independent: `%A` would follow LC_TIME, and the prompt must read the
+# same on every host.
+_WEEKDAY_NAMES = (
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+)
 
 PLANNING_SYSTEM_PROMPT = (
     "You are strangeclaw, a self-hosted autonomous agent. "
@@ -378,6 +395,7 @@ class Agent:
         self._subagent_runner = subagent_runner
         self._subagents_settings = _read_subagents_settings(self._agent_config)
         self._subagents_enabled = _read_subagents_enabled(self._agent_config)
+        self._timezone = _read_runtime_timezone(self._agent_config)
         self._clarify_enabled = clarify_enabled
         self._task_timeout_seconds = task_timeout_seconds
         self._deadline: float | None = None
@@ -1525,6 +1543,10 @@ class Agent:
             raise AgentError("Agent config is missing required llm mapping.")
         return dict(llm_config)
 
+    def now_block(self) -> dict[str, str]:
+        """Current date/time for the prompts, in the configured zone."""
+        return build_now_block(self._timezone)
+
     def build_planning_prompt(
         self,
         *,
@@ -1534,6 +1556,8 @@ class Agent:
         """Build planning-phase messages."""
         prompt_lines = [
             f"Goal:\n{goal}",
+            "",
+            f"Now: {json.dumps(self.now_block(), ensure_ascii=True)}",
             "",
             "Available tools:",
             json.dumps(self._tools.list_enabled(), ensure_ascii=True, indent=2),
@@ -1562,10 +1586,14 @@ class Agent:
         """Build execution-phase messages, enforcing token budget."""
         recent_history = self._recent_history(history)
         summary = self._history_summary or ""
+        # One reading per turn: the budget-trimming loop below rebuilds the
+        # payload, and `now` must not drift between those attempts.
+        now = self.now_block()
 
         while True:
             user_payload = {
                 "goal": goal,
+                "now": now,
                 "plan": plan,
                 "enabled_tools": self._tools.list_enabled(),
                 "tool_schemas": self._execution_action_surface,
@@ -1760,6 +1788,55 @@ def _read_context_int(agent_config: dict[str, Any], key: str, *, fallback: int) 
     if value <= 0:
         return fallback
     return value
+
+
+def _read_runtime_timezone(agent_config: dict[str, Any] | None) -> str:
+    """Read the zone name the host published, defaulting to ``UTC``.
+
+    Everything here fails soft. The host validates the name before it crosses,
+    but a guest that crashed on a missing or unloadable ``runtime`` key would
+    turn a cosmetic prompt field into a boot failure, and version skew (a host
+    predating the key) would break every guest.
+    """
+    if not isinstance(agent_config, dict):
+        return DEFAULT_TIMEZONE
+    runtime_cfg = agent_config.get("runtime")
+    if not isinstance(runtime_cfg, dict):
+        return DEFAULT_TIMEZONE
+    raw = runtime_cfg.get("timezone")
+    if not isinstance(raw, str) or not raw.strip():
+        return DEFAULT_TIMEZONE
+    return raw.strip()
+
+
+def _resolve_timezone(name: str) -> tuple[str, tzinfo]:
+    """Resolve a zone name to a tzinfo, falling back to UTC on any failure."""
+    try:
+        return name, zoneinfo.ZoneInfo(name)
+    except (ValueError, KeyError, OSError):
+        # ZoneInfoNotFoundError subclasses KeyError; a malformed key raises
+        # ValueError; a rootfs with no tz database raises OSError.
+        return DEFAULT_TIMEZONE, UTC
+
+
+def _now_in_zone(zone: tzinfo) -> datetime:
+    """Current wall-clock time in ``zone``.
+
+    Module-level and trivial on purpose: it is the single time source behind the
+    prompt `now` block, so tests monkeypatch this one name to freeze the clock.
+    """
+    return datetime.now(zone)
+
+
+def build_now_block(timezone_name: str) -> dict[str, str]:
+    """Build the `now` block embedded in planning and execution prompts."""
+    resolved_name, zone = _resolve_timezone(timezone_name)
+    moment = _now_in_zone(zone)
+    return {
+        "iso": moment.isoformat(timespec="seconds"),
+        "timezone": resolved_name,
+        "weekday": _WEEKDAY_NAMES[moment.weekday()],
+    }
 
 
 def _read_subagents_settings(agent_config: dict[str, Any] | None) -> dict[str, Any]:

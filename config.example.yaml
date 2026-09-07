@@ -134,6 +134,15 @@ context:
 loop:
   max_iterations: 50
 
+# runtime:
+#   # IANA zone name used for the `now` block (ISO timestamp, zone, weekday)
+#   # that every planning and execution prompt carries, so the model can reason
+#   # about "today" and "this week" instead of guessing from its training data.
+#   # Omitted: the host's local zone if it can be resolved, otherwise UTC.
+#   # An unknown name is rejected at config load. In Fire mode this is the only
+#   # `runtime` key forwarded to the guest.
+#   timezone: Europe/Vienna
+
 coordinator:
   max_active_sessions: 8       # global active-session cap (Fire counts active sandboxes)
 

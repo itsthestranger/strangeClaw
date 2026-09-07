@@ -5,7 +5,8 @@ from __future__ import annotations
 import logging
 import os
 import re
-from pathlib import Path
+import zoneinfo
+from pathlib import Path, PurePosixPath
 from typing import Any, cast
 
 import yaml
@@ -21,6 +22,8 @@ DEFAULT_FALLBACK_CONFIG = Path(__file__).resolve().parent / "config.example.yaml
 ENV_PATTERN = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 ENV_VAR_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 LOGGER = logging.getLogger(__name__)
+DEFAULT_TIMEZONE = "UTC"
+_LOCALTIME_PATH = Path("/etc/localtime")
 # Config-toggleable tool names = capability tools + the spawn_subagent toggle,
 # derived from the canonical registry in agent.tools so the two never drift.
 _KNOWN_TOOL_NAMES = set(default_tool_toggles())
@@ -148,6 +151,7 @@ def _validate_optional_fields(config: dict[str, Any]) -> None:
     _validate_host_services_optional_fields(config)
     _validate_firecracker_optional_fields(config)
     _validate_session_journal_optional_fields(config)
+    _validate_runtime_optional_fields(config)
 
 
 def _validate_legacy_integrations_field(config: dict[str, Any]) -> None:
@@ -642,3 +646,76 @@ def _validate_session_journal_optional_fields(config: dict[str, Any]) -> None:
 
     journal_section["enabled"] = enabled
     journal_section["max_bytes"] = max_bytes
+
+
+def _validate_runtime_optional_fields(config: dict[str, Any]) -> None:
+    runtime_section = config.get("runtime")
+    if runtime_section is None:
+        config["runtime"] = {"timezone": default_host_timezone()}
+        return
+    if not isinstance(runtime_section, dict):
+        raise ConfigError("Config field runtime must be a mapping.")
+
+    raw_timezone = runtime_section.get("timezone")
+    if raw_timezone is None:
+        runtime_section["timezone"] = default_host_timezone()
+        return
+    if not isinstance(raw_timezone, str) or not raw_timezone.strip():
+        raise ConfigError(
+            "Config field runtime.timezone must be a non-empty IANA time zone name, "
+            "for example 'Europe/Vienna'."
+        )
+    timezone_name = raw_timezone.strip()
+    if not is_valid_timezone(timezone_name):
+        raise ConfigError(
+            f"Config field runtime.timezone is not a known IANA time zone name: "
+            f"{timezone_name!r}."
+        )
+    runtime_section["timezone"] = timezone_name
+
+
+def is_valid_timezone(name: str) -> bool:
+    """Return whether ``name`` names a time zone this host's tz database knows.
+
+    ``UTC`` is always accepted: a host whose tz database is missing entirely
+    would otherwise reject the very default this module falls back to.
+    """
+    if name == DEFAULT_TIMEZONE:
+        return True
+    try:
+        zoneinfo.ZoneInfo(name)
+    except (ValueError, KeyError, OSError):
+        # ZoneInfoNotFoundError subclasses KeyError; a malformed key (absolute
+        # path, traversal) raises ValueError; an unreadable tz database, OSError.
+        return False
+    return True
+
+
+def default_host_timezone() -> str:
+    """Resolve the host's local IANA zone name, falling back to ``UTC``.
+
+    Stdlib only, and deliberately name-based: a ``TZ`` naming a zone the tz
+    database knows wins, then the zone name embedded in the ``/etc/localtime``
+    symlink target. Anything else (a POSIX ``TZ`` string, a copied rather than
+    symlinked ``/etc/localtime``, no tz database) resolves to ``UTC``.
+    """
+    tz_env = os.getenv("TZ")
+    if isinstance(tz_env, str):
+        # A leading ':' is the POSIX "implementation-defined" prefix and is
+        # not part of the zone name.
+        candidate = tz_env.strip().lstrip(":").strip()
+        if candidate and is_valid_timezone(candidate):
+            return candidate
+
+    try:
+        if _LOCALTIME_PATH.is_symlink():
+            target = PurePosixPath(os.readlink(_LOCALTIME_PATH)).parts
+            if "zoneinfo" in target:
+                index = len(target) - 1 - target[::-1].index("zoneinfo")
+                candidate = "/".join(target[index + 1 :])
+                if candidate and is_valid_timezone(candidate):
+                    return candidate
+    except OSError:
+        pass
+
+    return DEFAULT_TIMEZONE

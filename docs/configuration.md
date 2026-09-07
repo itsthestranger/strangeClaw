@@ -12,6 +12,37 @@ strangeClaw loads config from `~/.strangeclaw/config.yaml`, falling back to
   affordance only — it gates no tool call and no external effect, and it runs
   inside the sandbox. Enforcement lives host-side in the request broker.
 
+## Time Zone
+
+```yaml
+runtime:
+  timezone: Europe/Vienna
+```
+
+`runtime.timezone` is an IANA zone name. Every planning and execution prompt
+carries a small `now` block built from it:
+
+```json
+{"iso": "2026-09-07T14:22:41+02:00", "timezone": "Europe/Vienna", "weekday": "Monday"}
+```
+
+Without it the model has no date at all and falls back to its training cutoff,
+so "this week" and any recency filter are unanswerable.
+
+The whole `runtime` section is optional. When it is absent, the default is the
+host's local zone name if it can be resolved — a `TZ` naming a zone the host's
+tz database knows, else the zone name in the `/etc/localtime` symlink target —
+and `UTC` otherwise. A name the host's tz database does not know is rejected at
+config load, naming the key; so is a non-string value, and a `runtime` that is
+not a mapping.
+
+In Fire mode `runtime.timezone` is the **only** `runtime` key forwarded to the
+guest: the MMDS sanitizer drops everything else under `runtime` and substitutes
+`UTC` for a missing, non-string, or unknown value. The `now` block itself is
+built in the guest, from the guest clock, at the moment each prompt is
+assembled. A guest that receives no `runtime` key at all uses `UTC` rather than
+failing.
+
 ## LLMs
 
 Configure the model under `llm`:

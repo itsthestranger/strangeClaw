@@ -10,9 +10,10 @@ from typing import Any
 import pytest
 import yaml
 
+import config as config_module
 from agent.agent import _read_host_service_max_frame_bytes
 from agent.tools import DEFAULT_SHELL_ENV_DENYLIST
-from config import ConfigError, load_config
+from config import ConfigError, default_host_timezone, load_config
 from sandbox.fire import _max_frame_bytes, _sanitize_agent_config_for_mmds
 
 
@@ -732,3 +733,115 @@ def test_fire_mmds_payload_includes_subagent_settings_and_no_secrets(tmp_path: P
     # No credential or LLM provider material is delivered to the guest.
     assert "llm" not in fire_payload
     assert "super-secret-llm-key" not in json.dumps(fire_payload)
+
+
+def test_load_config_defaults_runtime_timezone_to_the_host_zone(tmp_path: Path) -> None:
+    """Absent `runtime`, the section is materialised from the host's own zone."""
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, _base_config(api_key="plain-key"))
+
+    loaded = load_config(config_path)
+
+    # ./test.sh pins TZ=UTC, so this is the developer-machine-independent value.
+    assert loaded["runtime"] == {"timezone": "UTC"}
+
+
+def test_load_config_defaults_timezone_when_runtime_present_without_it(
+    tmp_path: Path,
+) -> None:
+    config = _base_config(api_key="plain-key")
+    config["runtime"] = {}
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    assert load_config(config_path)["runtime"]["timezone"] == "UTC"
+
+
+def test_load_config_accepts_and_strips_a_valid_timezone(tmp_path: Path) -> None:
+    config = _base_config(api_key="plain-key")
+    config["runtime"] = {"timezone": "  Europe/Vienna  "}
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    assert load_config(config_path)["runtime"]["timezone"] == "Europe/Vienna"
+
+
+@pytest.mark.parametrize(
+    "timezone_value",
+    ["Not/AZone", "Europe/Viena", "PST", "../../etc/passwd", "/etc/localtime", ""],
+)
+def test_load_config_rejects_an_unknown_timezone(
+    tmp_path: Path, timezone_value: str
+) -> None:
+    config = _base_config(api_key="plain-key")
+    config["runtime"] = {"timezone": timezone_value}
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    with pytest.raises(ConfigError) as excinfo:
+        load_config(config_path)
+
+    assert "runtime.timezone" in str(excinfo.value)
+
+
+@pytest.mark.parametrize("timezone_value", [42, True, ["Europe/Vienna"], {"name": "UTC"}])
+def test_load_config_rejects_a_non_string_timezone(
+    tmp_path: Path, timezone_value: Any
+) -> None:
+    config = _base_config(api_key="plain-key")
+    config["runtime"] = {"timezone": timezone_value}
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    with pytest.raises(ConfigError, match="runtime.timezone"):
+        load_config(config_path)
+
+
+def test_load_config_rejects_non_mapping_runtime_section(tmp_path: Path) -> None:
+    config = _base_config(api_key="plain-key")
+    config["runtime"] = "Europe/Vienna"
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    with pytest.raises(ConfigError, match="runtime must be a mapping"):
+        load_config(config_path)
+
+
+def test_default_host_timezone_prefers_a_valid_tz_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("TZ", "Asia/Tokyo")
+
+    assert default_host_timezone() == "Asia/Tokyo"
+
+
+def test_default_host_timezone_ignores_a_posix_tz_string(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """`TZ=CET-1CEST,M3.5.0,M10.5.0/3` names no IANA zone; fall through, not crash."""
+    monkeypatch.setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3")
+    monkeypatch.setattr(config_module, "_LOCALTIME_PATH", tmp_path / "missing")
+
+    assert default_host_timezone() == "UTC"
+
+
+def test_default_host_timezone_reads_the_localtime_symlink(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("TZ", raising=False)
+    link = tmp_path / "localtime"
+    link.symlink_to("../usr/share/zoneinfo/Europe/Vienna")
+    monkeypatch.setattr(config_module, "_LOCALTIME_PATH", link)
+
+    assert default_host_timezone() == "Europe/Vienna"
+
+
+def test_default_host_timezone_falls_back_to_utc(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("TZ", raising=False)
+    link = tmp_path / "localtime"
+    link.symlink_to("/somewhere/else/Europe/Vienna")
+    monkeypatch.setattr(config_module, "_LOCALTIME_PATH", link)
+
+    assert default_host_timezone() == "UTC"

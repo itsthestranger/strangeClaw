@@ -8,6 +8,7 @@ import re
 import shlex
 import threading
 from collections import deque
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -2146,3 +2147,166 @@ def test_read_host_service_max_frame_bytes_without_host_services() -> None:
         agent_module._read_host_service_max_frame_bytes({"host_services": "nope"})
         == DEFAULT_MAX_FRAME_BYTES
     )
+
+
+def _prompt_agent(
+    agent_config: dict[str, Any] | None = None,
+    *,
+    token_budget: int = 100000,
+) -> Agent:
+    """An Agent wired only far enough to build prompts."""
+    scripted_llm = ScriptedLLM(responses=[], count_tokens_func=lambda messages: 1)
+    _host_transport, agent_transport = InProcessTransport.pair()
+    return Agent(
+        transport=agent_transport,
+        skills_dir=str(_skills_root()),
+        agent_config=agent_config,
+        token_budget=token_budget,
+        llm_runtime=scripted_llm,
+    )
+
+
+@pytest.fixture
+def frozen_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Freeze the single module-level time source behind the prompt `now` block."""
+
+    def fake_now(zone: Any) -> datetime:
+        # A Wednesday, chosen so the weekday name is not the same in every zone
+        # offset direction.
+        return datetime(2026, 9, 9, 23, 30, 0, tzinfo=UTC).astimezone(zone)
+
+    monkeypatch.setattr(agent_module, "_now_in_zone", fake_now)
+
+
+def test_execution_prompt_carries_now_block(frozen_clock: None) -> None:
+    agent = _prompt_agent({"runtime": {"timezone": "Europe/Vienna"}})
+
+    messages = agent.build_execution_prompt(
+        goal="g", plan={"steps": []}, history=[], activated_skills={}
+    )
+    payload = json.loads(messages[1]["content"])
+
+    assert payload["now"] == {
+        "iso": "2026-09-10T01:30:00+02:00",
+        "timezone": "Europe/Vienna",
+        "weekday": "Thursday",
+    }
+
+
+def test_planning_prompt_carries_now_block(frozen_clock: None) -> None:
+    agent = _prompt_agent({"runtime": {"timezone": "Europe/Vienna"}})
+
+    messages = agent.build_planning_prompt(goal="g")
+    now_lines = [
+        line for line in messages[1]["content"].splitlines() if line.startswith("Now: ")
+    ]
+
+    assert len(now_lines) == 1
+    assert json.loads(now_lines[0].removeprefix("Now: ")) == {
+        "iso": "2026-09-10T01:30:00+02:00",
+        "timezone": "Europe/Vienna",
+        "weekday": "Thursday",
+    }
+
+
+def test_prompts_default_to_utc_without_runtime_config(frozen_clock: None) -> None:
+    """No `runtime` key at all is the version-skew case: UTC, never a crash."""
+    agent = _prompt_agent({"llm": {"model": "m", "api_key": "k"}})
+
+    payload = json.loads(
+        agent.build_execution_prompt(
+            goal="g", plan={"steps": []}, history=[], activated_skills={}
+        )[1]["content"]
+    )
+
+    assert payload["now"] == {
+        "iso": "2026-09-09T23:30:00+00:00",
+        "timezone": "UTC",
+        "weekday": "Wednesday",
+    }
+
+
+def test_execution_prompt_now_is_stable_across_budget_trimming(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The budget loop rebuilds the payload; `now` must be read once, not per attempt."""
+    ticks = iter(range(1, 100))
+
+    def ticking_now(zone: Any) -> datetime:
+        return datetime(2026, 9, 9, 0, 0, next(ticks), tzinfo=UTC).astimezone(zone)
+
+    monkeypatch.setattr(agent_module, "_now_in_zone", ticking_now)
+
+    def count_tokens(messages: list[dict[str, Any]]) -> int:
+        payload = json.loads(messages[1]["content"])
+        return 100 + (len(payload["recent_history"]) * 100)
+
+    scripted_llm = ScriptedLLM(responses=[], count_tokens_func=count_tokens)
+    _host_transport, agent_transport = InProcessTransport.pair()
+    agent = Agent(
+        transport=agent_transport,
+        skills_dir=str(_skills_root()),
+        token_budget=120,
+        summary_threshold=50,
+        llm_runtime=scripted_llm,
+    )
+
+    messages = agent.build_execution_prompt(
+        goal="g",
+        plan={"steps": []},
+        history=[{"type": "action", "idx": 1}, {"type": "action", "idx": 2}],
+        activated_skills={},
+    )
+    payload = json.loads(messages[1]["content"])
+
+    assert payload["recent_history"] == []
+    assert payload["now"]["iso"] == "2026-09-09T00:00:01+00:00"
+
+
+@pytest.mark.parametrize(
+    "agent_config",
+    [
+        None,
+        {},
+        {"runtime": None},
+        {"runtime": "Europe/Vienna"},
+        {"runtime": {}},
+        {"runtime": {"timezone": None}},
+        {"runtime": {"timezone": ""}},
+        {"runtime": {"timezone": "   "}},
+        {"runtime": {"timezone": 42}},
+        {"runtime": {"timezone": ["Europe/Vienna"]}},
+    ],
+)
+def test_read_runtime_timezone_falls_back_to_utc(agent_config: Any) -> None:
+    assert agent_module._read_runtime_timezone(agent_config) == "UTC"
+
+
+def test_read_runtime_timezone_strips_a_valid_name() -> None:
+    assert (
+        agent_module._read_runtime_timezone({"runtime": {"timezone": " Asia/Tokyo "}})
+        == "Asia/Tokyo"
+    )
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["Not/AZone", "", "../../etc/passwd", "/etc/localtime", "UTC+2"],
+)
+def test_now_block_falls_back_to_utc_for_an_unloadable_zone(name: str) -> None:
+    block = agent_module.build_now_block(name)
+
+    assert block["timezone"] == "UTC"
+    assert block["iso"].endswith("+00:00")
+    assert block["weekday"] in _WEEKDAY_NAMES_FOR_TEST
+
+
+_WEEKDAY_NAMES_FOR_TEST = {
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sunday",
+}

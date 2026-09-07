@@ -31,6 +31,7 @@ from agent.tools import (
     default_tool_toggles,
 )
 from agent.transport import DEFAULT_MAX_FRAME_BYTES, derive_max_frame_bytes
+from config import DEFAULT_TIMEZONE, is_valid_timezone
 from host_secrets import load_secrets
 from sandbox.broker import RequestBroker
 from sandbox.host_services import HostServiceServer
@@ -1829,6 +1830,16 @@ def _validate_agent_config_payload(payload: Mapping[str, Any]) -> None:
         if max_iterations <= 0:
             raise FirecrackerConfigError("config.max_iterations must be greater than zero.")
 
+    runtime = payload.get("runtime")
+    if runtime is not None:
+        if not isinstance(runtime, Mapping):
+            raise FirecrackerConfigError("config.runtime must be an object when provided.")
+        timezone_name = runtime.get("timezone")
+        if timezone_name is not None and not isinstance(timezone_name, str):
+            raise FirecrackerConfigError(
+                "config.runtime.timezone must be a string when provided."
+            )
+
 
 def _max_frame_bytes(config: Mapping[str, Any]) -> int:
     """Read the transport frame cap from host_services, falling back to the default."""
@@ -1890,6 +1901,7 @@ def _coerce_agent_config_template(
                 "llm_max_request_bytes": DEFAULT_LLM_MAX_REQUEST_BYTES,
                 "max_frame_bytes": derive_max_frame_bytes(DEFAULT_LLM_MAX_REQUEST_BYTES),
             },
+            "runtime": {"timezone": DEFAULT_TIMEZONE},
         }
 
     raise FirecrackerConfigError("FireSandbox requires either agent_config or llm_config.")
@@ -2009,6 +2021,9 @@ def _sanitize_agent_config_for_mmds(config: Mapping[str, Any]) -> dict[str, Any]
         # host-only knobs that change nothing in Fire mode.
         "shell": _sanitize_shell_for_mmds(config),
         "subagents": _sanitize_subagents_for_mmds(config),
+        # The guest builds the `now` block in every prompt, so the zone name has
+        # to cross. Only the name does -- see _sanitize_runtime_for_mmds.
+        "runtime": _sanitize_runtime_for_mmds(config),
         # The frame cap crosses into the guest so both readers bound their
         # buffers at the same configured value instead of silently diverging.
         "host_services": {
@@ -2018,6 +2033,26 @@ def _sanitize_agent_config_for_mmds(config: Mapping[str, Any]) -> dict[str, Any]
     }
     _validate_agent_config_payload(payload)
     return payload
+
+
+def _sanitize_runtime_for_mmds(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Produce the `runtime` block delivered to the guest via MMDS.
+
+    Exactly one key crosses the boundary: `runtime.timezone`, as a string the
+    host has re-checked against its own tz database. Every other key under
+    `runtime` is dropped rather than forwarded, so growing the host-side
+    `runtime` section never widens what the guest is told. A missing, non-string
+    or unknown zone name becomes `"UTC"` here rather than reaching the guest.
+    """
+    raw = config.get("runtime")
+    src: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+
+    candidate = src.get("timezone")
+    if isinstance(candidate, str):
+        name = candidate.strip()
+        if name and is_valid_timezone(name):
+            return {"timezone": name}
+    return {"timezone": DEFAULT_TIMEZONE}
 
 
 def _sanitize_shell_for_mmds(config: Mapping[str, Any]) -> dict[str, Any]:
