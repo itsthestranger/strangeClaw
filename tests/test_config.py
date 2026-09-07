@@ -252,7 +252,7 @@ def test_load_config_sets_optional_defaults(tmp_path: Path) -> None:
         "env_denylist": ["*KEY*", "*TOKEN*", "*SECRET*", "*PASSWORD*", "AWS_*", "GOOGLE_*"],
         "max_output_chars": 8000,
     }
-    assert loaded["web_fetch"] == {"max_response_bytes": 524288}
+    assert loaded["web_fetch"] == {"max_response_bytes": 524288, "max_output_chars": 20000}
     assert loaded["skills"] == {"directory": "./skills", "max_file_chars": 20000}
     assert loaded["host_services"] == {
         "llm_timeout_seconds": 120,
@@ -582,6 +582,41 @@ def test_load_config_rejects_invalid_web_fetch_max_response_bytes(tmp_path: Path
     _write_config(config_path, config)
 
     with pytest.raises(ConfigError, match=r"web_fetch\.max_response_bytes"):
+        load_config(config_path)
+
+
+def test_load_config_defaults_web_fetch_max_output_chars(tmp_path: Path) -> None:
+    config = _base_config(api_key="plain-key")
+    config["web_fetch"] = {"max_response_bytes": 1024}
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    loaded = load_config(config_path)
+
+    assert loaded["web_fetch"] == {"max_response_bytes": 1024, "max_output_chars": 20000}
+
+
+def test_load_config_accepts_web_fetch_max_output_chars(tmp_path: Path) -> None:
+    config = _base_config(api_key="plain-key")
+    config["web_fetch"] = {"max_output_chars": 5000}
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    loaded = load_config(config_path)
+
+    assert loaded["web_fetch"]["max_output_chars"] == 5000
+
+
+@pytest.mark.parametrize("value", [0, -1, True, "many"])
+def test_load_config_rejects_invalid_web_fetch_max_output_chars(
+    tmp_path: Path, value: object
+) -> None:
+    config = _base_config(api_key="plain-key")
+    config["web_fetch"] = {"max_output_chars": value}
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    with pytest.raises(ConfigError, match=r"web_fetch\.max_output_chars"):
         load_config(config_path)
 
 

@@ -641,7 +641,9 @@ def test_yolo_integration_web_fetch_returns_raw_html_body(
                 text="",
                 action=ToolCall(
                     tool="web_fetch",
-                    args={"url": "https://public.example.com/page"},
+                    # `extract: raw` is the pass-through read: what the host
+                    # handed the guest, unparsed by either side.
+                    args={"url": "https://public.example.com/page", "extract": "raw"},
                 ),
                 usage=None,
             ),

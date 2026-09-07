@@ -2965,6 +2965,21 @@ def test_mmds_sanitizer_forwards_a_configured_timezone() -> None:
     assert sanitized["runtime"] == {"timezone": "Europe/Vienna"}
 
 
+def test_mmds_sanitizer_defaults_web_fetch_max_output_chars() -> None:
+    """A host config predating the key must still deliver one to the guest."""
+    agent_config = _agent_config(
+        model="openai/gpt-4.1-mini",
+        api_key="sk-host",
+        max_tokens=1024,
+        temperature=0.2,
+    )
+    agent_config["web_fetch"] = {"max_response_bytes": 1024}
+
+    sanitized = _sanitize_agent_config_for_mmds(agent_config)
+
+    assert sanitized["web_fetch"] == {"max_response_bytes": 1024, "max_output_chars": 20000}
+
+
 def test_llm_config_fallback_template_carries_a_runtime_timezone() -> None:
     """The template path never reaches the sanitizer, so it must default too."""
     template = _coerce_agent_config_template(

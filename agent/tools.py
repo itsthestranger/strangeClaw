@@ -7,16 +7,43 @@ import json
 import os
 import re
 import subprocess
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from agent import textextract
 from agent.broker_client import BrokerClient, HostServiceError
 from agent.llm_types import ToolCall
 from agent.truncate import truncate_head_tail
 
 _DEFAULT_SHELL_TIMEOUT_SECONDS = 60.0
 _HTTP_REQUEST_ALLOWED_METHODS = {"GET", "POST", "PUT", "DELETE", "PATCH"}
+
+# `web_fetch` reading budget. The broker hands the guest a whole page; the guest
+# decides how much of it enters the observation. `shell.max_output_chars` is the
+# per-call default so both tools answer to one operator-facing number, and
+# `web_fetch.max_output_chars` is the ceiling above it — a page is easily an
+# order of magnitude larger than a command's output, so it gets its own cap.
+DEFAULT_WEB_FETCH_MAX_OUTPUT_CHARS = 20000
+DEFAULT_WEB_FETCH_MAX_RESPONSE_BYTES = 524288
+
+# Guest-side page cache. Paging through one document with `offset`, or searching
+# it with `find`, must not re-fetch it: the second read would cost a broker round
+# trip and could observe different bytes than the first. Three entries is enough
+# to hold the page being read plus the two it was compared against; the cache is
+# guest memory only and is dropped at task boundaries.
+_WEB_FETCH_CACHE_ENTRIES = 3
+
+_WEB_FETCH_EXTRACT_MODES = ("raw", "text", "markdown")
+_WEB_FETCH_FIND_MAX_CHARS = 200
+_WEB_FETCH_FIND_MAX_MATCHES = 10
+_WEB_FETCH_FIND_WINDOW_CHARS = 300
+
+# Response headers kept in the observation. The rest (cookies, CDN and tracing
+# ids, security policies) are noise the model has no use for and pure token
+# cost, so the guest drops them rather than the host: the broker stays a pipe.
+_WEB_FETCH_KEPT_HEADERS = ("content-type", "content-length", "last-modified")
 
 # Shell output budget, in characters, split evenly between head and tail. The
 # default is the operator-facing `shell.max_output_chars`; a single call may ask
@@ -119,6 +146,7 @@ class Tools:
         self._task_counter = 0
         self._task_label = "task0"
         self._shell_call_counter = 0
+        self._web_fetch_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         raw_tools = config.get("tools")
         if isinstance(raw_tools, dict):
             enabled: set[str] = {
@@ -135,13 +163,17 @@ class Tools:
         return sorted(self._enabled)
 
     def reset_task_state(self, task_id: str | None = None) -> None:
-        """Drop per-task shell state: clear spilled output and restart numbering.
+        """Drop per-task tool state: spilled output, numbering, fetched pages.
 
         Called by the agent at task start and on stop. Spill files are scratch
         for one task only; leaving them would let a later task read (and export)
         output it never produced, and would let the ``<task>-<n>`` names collide.
+        The `web_fetch` cache is dropped for the same reason plus a freshness
+        one: a new task asking for a URL wants the page as it is now, not the
+        copy the previous task happened to read.
         """
         self._clear_spill_dir()
+        self._web_fetch_cache.clear()
         self._task_counter += 1
         label = _TASK_LABEL_UNSAFE.sub("-", task_id or "").strip("-")[:48]
         self._task_label = label or f"task{self._task_counter}"
@@ -560,13 +592,15 @@ class Tools:
         return {
             "name": "web_fetch",
             "description": (
-                "Fetches url with GET through the host broker. On success, "
-                "exit_code is 0 and stdout holds JSON between DATA markers: {status_code, "
-                "headers, body, truncated}; body is decoded text cut at a fixed "
-                "byte cap with no way to fetch the rest. On failure, stdout holds "
-                "the broker's error JSON; for policy_denied, do not retry the "
-                "same URL — report reason, requested_method, requested_url. Use "
-                "http_request for authenticated requests or other methods."
+                "Fetches url with GET through the host broker. "
+                "On success stdout holds JSON between DATA markers: {status_code, "
+                "headers, extract, offset, chars_returned, total_chars, has_more, "
+                "truncated_by_broker, body}. Default extract=text strips the HTML; "
+                "markdown keeps links, raw gives the untouched body. While has_more, "
+                "re-read the same url with offset, or jump there with find. Repeat "
+                "reads are cached. On failure stdout holds the broker's error JSON; "
+                "for policy_denied, do not retry the same URL — report reason, "
+                "requested_method, requested_url."
             ),
             "parameters": {
                 "type": "object",
@@ -574,6 +608,40 @@ class Tools:
                     "url": {
                         "type": "string",
                         "description": "The URL to fetch with GET.",
+                    },
+                    "extract": {
+                        "type": "string",
+                        "enum": list(_WEB_FETCH_EXTRACT_MODES),
+                        "description": (
+                            "How to read the response body: 'text' (default) for "
+                            "readable text, 'markdown' when link targets matter, "
+                            "'raw' for the body exactly as received."
+                        ),
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": (
+                            "Character offset into the extracted text to start "
+                            "reading at (default 0). Page with the previous "
+                            "response's offset + chars_returned."
+                        ),
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": (
+                            "Maximum characters to return (default "
+                            "shell.max_output_chars, clamped to "
+                            "web_fetch.max_output_chars)."
+                        ),
+                    },
+                    "find": {
+                        "type": "string",
+                        "description": (
+                            "Case-insensitive literal substring (1-200 chars). "
+                            "Returns up to 10 matches of surrounding text with "
+                            "char_offset instead of body; offset is where the "
+                            "search starts."
+                        ),
                     },
                 },
                 "required": ["url"],
@@ -656,10 +724,136 @@ class Tools:
         url = args.get("url")
         if not isinstance(url, str) or not url.strip():
             return ToolResult(exit_code=1, stdout="", stderr="web_fetch.url must be a string.")
-        return self._dispatch_broker_action(
-            {"action": "web_fetch", "url": url.strip()},
-            label="web_fetch",
+        target_url = url.strip()
+
+        extract_mode, error = _resolve_web_fetch_extract(args.get("extract"))
+        if error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=error)
+        offset, error = _resolve_web_fetch_offset(args.get("offset"))
+        if error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=error)
+        find, error = _resolve_web_fetch_find(args.get("find"))
+        if error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=error)
+        max_chars, clamped_to, error = self._resolve_web_fetch_max_chars(args.get("max_chars"))
+        if error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=error)
+
+        outcome = self._web_fetch_page(target_url)
+        if isinstance(outcome, ToolResult):
+            return outcome
+        if outcome.get("success") is not True:
+            # The broker's denial envelope is the model's contract (it names
+            # reason/requested_url), so it is passed through untouched.
+            return ToolResult(exit_code=1, stdout=wrap_external_data(outcome), stderr="")
+
+        # `extract: raw` with no reading arguments is the pre-K1.11 call, and
+        # keeps the pre-K1.11 observation byte for byte.
+        reading = any(args.get(name) is not None for name in ("offset", "max_chars", "find"))
+        if extract_mode == "raw" and not reading:
+            return ToolResult(exit_code=0, stdout=wrap_external_data(outcome), stderr="")
+
+        body = outcome.get("body")
+        raw_body = body if isinstance(body, str) else ""
+        if extract_mode == "raw":
+            text = raw_body
+        elif extract_mode == "markdown":
+            text = textextract.extract(raw_body, "markdown", base_url=target_url)
+        else:
+            text = textextract.extract(raw_body, "text", base_url=target_url)
+
+        content: dict[str, Any]
+        if find is None:
+            window = text[offset : offset + max_chars]
+            chars_returned = len(window)
+            has_more = offset + chars_returned < len(text)
+            content = {"body": window}
+        else:
+            matches, chars_returned, has_more = _find_windows(text, find, offset, max_chars)
+            content = {"matches": matches}
+
+        observation: dict[str, Any] = {
+            "success": True,
+            "status_code": outcome.get("status_code"),
+            "headers": _minimized_headers(outcome.get("headers")),
+            "extract": extract_mode,
+            "offset": offset,
+            "chars_returned": chars_returned,
+            "total_chars": len(text),
+            "has_more": has_more,
+            "truncated_by_broker": outcome.get("truncated") is True,
+        }
+        if clamped_to is not None:
+            observation["max_chars_clamped_to"] = clamped_to
+        observation.update(content)
+        return ToolResult(exit_code=0, stdout=wrap_external_data(observation), stderr="")
+
+    def _web_fetch_page(self, url: str) -> dict[str, Any] | ToolResult:
+        """Return the broker result for ``url``, from cache when it is held.
+
+        A cache hit makes no broker call at all, so paging and searching one
+        page cost exactly one fetch. Only successful results are cached, and
+        only bodies within `web_fetch.max_response_bytes` — the cache must not
+        become a way to pin several megabytes of page in guest memory.
+        """
+        cached = self._web_fetch_cache.get(url)
+        if cached is not None:
+            self._web_fetch_cache.move_to_end(url)
+            return cached
+        outcome = self._call_broker_action({"action": "web_fetch", "url": url}, label="web_fetch")
+        if isinstance(outcome, ToolResult):
+            return outcome
+        if outcome.get("success") is True:
+            self._cache_web_fetch_page(url, outcome)
+        return outcome
+
+    def _cache_web_fetch_page(self, url: str, result: dict[str, Any]) -> None:
+        body = result.get("body")
+        if not isinstance(body, str):
+            return
+        if len(body.encode("utf-8", errors="replace")) > self._configured_max_response_bytes():
+            return
+        self._web_fetch_cache[url] = result
+        self._web_fetch_cache.move_to_end(url)
+        while len(self._web_fetch_cache) > _WEB_FETCH_CACHE_ENTRIES:
+            self._web_fetch_cache.popitem(last=False)
+
+    def _resolve_web_fetch_max_chars(self, raw: Any) -> tuple[int, int | None, str | None]:
+        """Resolve the read budget: ``(max_chars, clamped-to value, error)``.
+
+        The ceiling silently applies to the configured default (that is the
+        operator's own arithmetic), but a caller asking for more than the
+        ceiling is told what it actually got.
+        """
+        ceiling = self._configured_web_fetch_max_output_chars()
+        if raw is None:
+            return min(self._configured_max_output_chars(), ceiling), None, None
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+            return 0, None, "web_fetch.max_chars must be an integer greater than zero."
+        if raw > ceiling:
+            return ceiling, ceiling, None
+        return raw, None, None
+
+    def _configured_web_fetch_max_output_chars(self) -> int:
+        """`web_fetch.max_output_chars`, defaulting when a host omits the key.
+
+        A host predating this key delivers a `web_fetch` mapping without it, so
+        a missing or unusable value falls back rather than failing the guest.
+        """
+        return _positive_int(
+            self._web_fetch_config().get("max_output_chars"),
+            DEFAULT_WEB_FETCH_MAX_OUTPUT_CHARS,
         )
+
+    def _configured_max_response_bytes(self) -> int:
+        return _positive_int(
+            self._web_fetch_config().get("max_response_bytes"),
+            DEFAULT_WEB_FETCH_MAX_RESPONSE_BYTES,
+        )
+
+    def _web_fetch_config(self) -> dict[str, Any]:
+        web_fetch_cfg = self._config.get("web_fetch")
+        return web_fetch_cfg if isinstance(web_fetch_cfg, dict) else {}
 
     def _execute_http_request(self, args: dict[str, Any]) -> ToolResult:
         method_raw = args.get("method")
@@ -736,6 +930,24 @@ class Tools:
         surfaces transport failures, validates the success envelope, and wraps the
         response as external data. Per-tool error strings use ``label``.
         """
+        outcome = self._call_broker_action(payload, label=label)
+        if isinstance(outcome, ToolResult):
+            return outcome
+        return ToolResult(
+            exit_code=0 if outcome.get("success") else 1,
+            stdout=wrap_external_data(outcome),
+            stderr="",
+        )
+
+    def _call_broker_action(
+        self, payload: dict[str, Any], *, label: str
+    ) -> dict[str, Any] | ToolResult:
+        """Call the broker, returning its envelope or the failure to report.
+
+        Split out of ``_dispatch_broker_action`` because ``web_fetch`` needs the
+        envelope itself (to cache and to read from) rather than a wrapped
+        observation. Per-tool error strings use ``label``.
+        """
         if self._broker is None:
             return ToolResult(
                 exit_code=1,
@@ -753,11 +965,7 @@ class Tools:
                 stdout="",
                 stderr=f"invalid broker response for {label}: missing success envelope.",
             )
-        return ToolResult(
-            exit_code=0 if success else 1,
-            stdout=wrap_external_data(result),
-            stderr="",
-        )
+        return result
 
     def _configured_max_results(self) -> int | None:
         web_search_cfg = self._config.get("web_search", {})
@@ -789,6 +997,93 @@ def _resolve_workdir(raw: Any) -> tuple[str | None, str | None]:
     if not resolved.is_dir():
         return None, f"shell.workdir is not a directory: {raw}"
     return str(resolved), None
+
+
+def _positive_int(raw: Any, default: int) -> int:
+    """Coerce a config value to a positive int, falling back to ``default``."""
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        return default
+    return raw
+
+
+def _resolve_web_fetch_extract(raw: Any) -> tuple[str, str | None]:
+    if raw is None:
+        return "text", None
+    if not isinstance(raw, str) or raw not in _WEB_FETCH_EXTRACT_MODES:
+        modes = ", ".join(_WEB_FETCH_EXTRACT_MODES)
+        return "", f"web_fetch.extract must be one of: {modes}."
+    return raw, None
+
+
+def _resolve_web_fetch_offset(raw: Any) -> tuple[int, str | None]:
+    if raw is None:
+        return 0, None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        return 0, "web_fetch.offset must be an integer greater than or equal to zero."
+    return raw, None
+
+
+def _resolve_web_fetch_find(raw: Any) -> tuple[str | None, str | None]:
+    if raw is None:
+        return None, None
+    if not isinstance(raw, str) or not 1 <= len(raw) <= _WEB_FETCH_FIND_MAX_CHARS:
+        return None, (
+            "web_fetch.find must be a string of 1 to "
+            f"{_WEB_FETCH_FIND_MAX_CHARS} characters."
+        )
+    return raw, None
+
+
+def _minimized_headers(raw: Any) -> dict[str, str]:
+    """Keep only the few response headers a reader can act on, lower-cased."""
+    if not isinstance(raw, dict):
+        return {}
+    lowered: dict[str, Any] = {}
+    for key, value in raw.items():
+        if isinstance(key, str):
+            lowered.setdefault(key.lower(), value)
+    return {
+        name: lowered[name] if isinstance(lowered[name], str) else str(lowered[name])
+        for name in _WEB_FETCH_KEPT_HEADERS
+        if name in lowered
+    }
+
+
+def _find_windows(
+    text: str, needle: str, offset: int, max_chars: int
+) -> tuple[list[dict[str, Any]], int, bool]:
+    """Locate ``needle`` in ``text``, returning ``(windows, chars, has_more)``.
+
+    The search is a case-insensitive literal, run as an escaped regex rather
+    than over a lower-cased copy: case folding can change a string's length,
+    and ``char_offset`` has to be an index into ``text`` the caller can hand
+    straight back as ``offset``.
+    """
+    pattern = re.compile(re.escape(needle), re.IGNORECASE)
+    windows: list[dict[str, Any]] = []
+    used = 0
+    has_more = False
+    for match in pattern.finditer(text, offset):
+        if len(windows) >= _WEB_FETCH_FIND_MAX_MATCHES:
+            has_more = True
+            break
+        start = max(0, match.start() - _WEB_FETCH_FIND_WINDOW_CHARS)
+        end = min(len(text), match.end() + _WEB_FETCH_FIND_WINDOW_CHARS)
+        window = text[start:end]
+        remaining = max_chars - used
+        if remaining <= 0:
+            has_more = True
+            break
+        if len(window) > remaining:
+            # The read budget applies to matches too, so a small max_chars can
+            # never be escaped by asking for ten windows instead of one page.
+            window = window[:remaining]
+            has_more = True
+        used += len(window)
+        windows.append({"char_offset": match.start(), "text": window})
+        if has_more:
+            break
+    return windows, used, has_more
 
 
 def _denylisted_pattern(name: str, patterns: tuple[str, ...]) -> str | None:

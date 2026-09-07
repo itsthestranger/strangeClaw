@@ -760,3 +760,419 @@ def test_capability_tool_schema_names_snapshot() -> None:
         "web_fetch",
         "http_request",
     }
+
+
+# --- web_fetch reading: extract, offset, max_chars, find, and the page cache ---
+
+# The observation `web_fetch` produced before reading arguments existed. An
+# `extract: raw` call with no reading arguments must still produce exactly this,
+# byte for byte, so an agent (or operator) relying on the old envelope is not
+# broken by the new one.
+_LEGACY_WEB_FETCH_STDOUT = (
+    '--- BEGIN DATA ---\n{"success":true,"status_code":200,"headers":'
+    '{"Content-Type":"text/html; charset=utf-8","Server":"nginx"},"body":'
+    '"<html><body><p>Hello</p></body></html>","truncated":false}\n--- END DATA ---'
+)
+
+_LEGACY_WEB_FETCH_RESULT: dict[str, Any] = {
+    "success": True,
+    "status_code": 200,
+    "headers": {"Content-Type": "text/html; charset=utf-8", "Server": "nginx"},
+    "body": "<html><body><p>Hello</p></body></html>",
+    "truncated": False,
+}
+
+
+class _PageBroker:
+    """Broker fake serving one body per URL and counting every call.
+
+    ``FakeBrokerClient`` keys on the service name, which cannot distinguish two
+    URLs; the cache tests need per-URL bodies and an exact call count.
+    """
+
+    def __init__(self, pages: dict[str, str]) -> None:
+        self.pages = dict(pages)
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def call(self, service: str, payload: dict[str, Any]) -> dict[str, Any]:
+        self.calls.append((service, payload))
+        url = str(payload.get("url", ""))
+        return {
+            "success": True,
+            "status_code": 200,
+            "headers": {"Content-Type": "text/html"},
+            "body": self.pages.get(url, f"<p>{url}</p>"),
+            "truncated": False,
+        }
+
+    def urls_fetched(self) -> list[str]:
+        return [str(payload.get("url")) for _, payload in self.calls]
+
+
+def _fetch(tools: Tools, url: str, **args: Any) -> dict[str, Any]:
+    """Run one `web_fetch` and return its unwrapped observation."""
+    result = tools.execute(ToolCall(tool="web_fetch", args={"url": url, **args}))
+    assert result.exit_code == 0, result.stderr
+    return _unwrap_data(result.stdout)
+
+
+def test_tools_web_fetch_defaults_to_text_extraction() -> None:
+    broker = _recording_broker(
+        {
+            "success": True,
+            "status_code": 200,
+            "headers": {"Content-Type": "text/html"},
+            "body": "<html><head><title>Doc</title></head><body><p>Hello <b>there</b></p>"
+            "<script>var x = 1;</script></body></html>",
+            "truncated": False,
+        }
+    )
+    tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
+
+    payload = _fetch(tools, "https://example.com")
+
+    assert payload["extract"] == "text"
+    assert payload["body"] == "Doc\n\nHello there"
+    assert "<p>" not in payload["body"]
+    assert "var x" not in payload["body"]
+    assert payload["offset"] == 0
+    assert payload["total_chars"] == len(payload["body"])
+    assert payload["has_more"] is False
+    assert payload["truncated_by_broker"] is False
+
+
+def test_tools_web_fetch_markdown_extraction_keeps_link_targets() -> None:
+    broker = _recording_broker(
+        {
+            "success": True,
+            "status_code": 200,
+            "headers": {"Content-Type": "text/html"},
+            "body": '<html><body><h2>Docs</h2><p><a href="/guide">Guide</a></p></body></html>',
+            "truncated": False,
+        }
+    )
+    tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
+
+    payload = _fetch(tools, "https://example.com/index.html", extract="markdown")
+
+    assert payload["extract"] == "markdown"
+    assert "## Docs" in payload["body"]
+    # Relative links are resolved against the fetched URL, so a link target the
+    # model reads back is directly fetchable.
+    assert "[Guide](https://example.com/guide)" in payload["body"]
+
+
+def test_tools_web_fetch_raw_without_reading_args_is_the_legacy_envelope() -> None:
+    """The pre-K1.11 observation survives byte for byte."""
+    broker = _recording_broker(_LEGACY_WEB_FETCH_RESULT)
+    tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
+
+    result = tools.execute(
+        ToolCall(tool="web_fetch", args={"url": "https://example.com", "extract": "raw"})
+    )
+
+    assert result.exit_code == 0
+    assert result.stdout == _LEGACY_WEB_FETCH_STDOUT
+
+
+def test_tools_web_fetch_raw_with_reading_args_uses_the_new_envelope() -> None:
+    broker = _recording_broker(_LEGACY_WEB_FETCH_RESULT)
+    tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
+
+    payload = _fetch(tools, "https://example.com", extract="raw", offset=6)
+
+    assert payload["extract"] == "raw"
+    assert payload["offset"] == 6
+    # `raw` still means "the body, unparsed" — only the window moved.
+    assert payload["body"] == _LEGACY_WEB_FETCH_RESULT["body"][6:]
+    assert payload["total_chars"] == len(_LEGACY_WEB_FETCH_RESULT["body"])
+
+
+def test_tools_web_fetch_offset_pages_through_extracted_text() -> None:
+    body = "".join(f"<p>chunk{index:02d}</p>" for index in range(20))
+    broker = _recording_broker(
+        {
+            "success": True,
+            "status_code": 200,
+            "headers": {"Content-Type": "text/html"},
+            "body": body,
+            "truncated": False,
+        }
+    )
+    tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
+
+    first = _fetch(tools, "https://example.com", max_chars=40)
+    second = _fetch(
+        tools,
+        "https://example.com",
+        offset=first["offset"] + first["chars_returned"],
+        max_chars=40,
+    )
+
+    assert first["chars_returned"] == 40
+    assert first["has_more"] is True
+    assert second["offset"] == 40
+    assert second["chars_returned"] > 0
+    assert first["total_chars"] == second["total_chars"]
+    whole = _fetch(tools, "https://example.com")
+    assert whole["body"].startswith(first["body"] + second["body"])
+    assert whole["has_more"] is False
+
+
+def test_tools_web_fetch_repeat_reads_make_no_second_broker_call() -> None:
+    broker = _PageBroker({"https://example.com": "<p>" + "word " * 500 + "</p>"})
+    tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
+
+    _fetch(tools, "https://example.com", max_chars=100)
+    _fetch(tools, "https://example.com", offset=100, max_chars=100)
+    _fetch(tools, "https://example.com", extract="markdown")
+    _fetch(tools, "https://example.com", find="word")
+
+    assert len(broker.calls) == 1
+
+
+def test_tools_web_fetch_find_returns_bounded_case_insensitive_windows() -> None:
+    filler = "." * 1000
+    body = filler.join(["start"] + ["NeEdLe"] * 12)
+    broker = _recording_broker(
+        {
+            "success": True,
+            "status_code": 200,
+            "headers": {"Content-Type": "text/plain"},
+            "body": body,
+            "truncated": False,
+        }
+    )
+    tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
+
+    payload = _fetch(tools, "https://example.com", extract="raw", find="needle")
+
+    matches = payload["matches"]
+    assert "body" not in payload
+    assert len(matches) == 10
+    assert payload["has_more"] is True
+    for match in matches:
+        # `char_offset` is an index into the extracted text: it must land on the
+        # match itself, so the model can hand it straight back as `offset`.
+        assert body[match["char_offset"] : match["char_offset"] + 6] == "NeEdLe"
+        assert len(match["text"]) == 300 + len("NeEdLe") + 300
+    assert payload["chars_returned"] == sum(len(match["text"]) for match in matches)
+
+
+def test_tools_web_fetch_find_starts_searching_at_offset() -> None:
+    body = "alpha" + "." * 500 + "alpha"
+    broker = _recording_broker(
+        {
+            "success": True,
+            "status_code": 200,
+            "headers": {"Content-Type": "text/plain"},
+            "body": body,
+            "truncated": False,
+        }
+    )
+    tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
+
+    payload = _fetch(tools, "https://example.com", extract="raw", find="alpha", offset=1)
+
+    assert [match["char_offset"] for match in payload["matches"]] == [505]
+    assert payload["offset"] == 1
+
+
+def test_tools_web_fetch_rejects_overlong_find() -> None:
+    broker = _recording_broker(_LEGACY_WEB_FETCH_RESULT)
+    tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
+
+    result = tools.execute(
+        ToolCall(tool="web_fetch", args={"url": "https://example.com", "find": "x" * 201})
+    )
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert result.stderr == "web_fetch.find must be a string of 1 to 200 characters."
+    assert broker.calls == []
+
+
+@pytest.mark.parametrize(
+    ("args", "expected"),
+    [
+        ({"extract": "summary"}, "web_fetch.extract must be one of: raw, text, markdown."),
+        (
+            {"offset": -1},
+            "web_fetch.offset must be an integer greater than or equal to zero.",
+        ),
+        (
+            {"offset": True},
+            "web_fetch.offset must be an integer greater than or equal to zero.",
+        ),
+        ({"max_chars": 0}, "web_fetch.max_chars must be an integer greater than zero."),
+        ({"max_chars": "lots"}, "web_fetch.max_chars must be an integer greater than zero."),
+        ({"find": ""}, "web_fetch.find must be a string of 1 to 200 characters."),
+    ],
+)
+def test_tools_web_fetch_rejects_invalid_reading_arguments(
+    args: dict[str, Any], expected: str
+) -> None:
+    broker = _recording_broker(_LEGACY_WEB_FETCH_RESULT)
+    tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
+
+    result = tools.execute(ToolCall(tool="web_fetch", args={"url": "https://e.com", **args}))
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert result.stderr == expected
+    assert broker.calls == []
+
+
+def test_tools_web_fetch_cache_evicts_the_least_recently_used_page() -> None:
+    urls = [f"https://example.com/{index}" for index in range(4)]
+    broker = _PageBroker({url: f"<p>page {url}</p>" for url in urls})
+    tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
+
+    for url in urls[:3]:
+        _fetch(tools, url)
+    _fetch(tools, urls[0])  # refreshes urls[0], making urls[1] the oldest
+    _fetch(tools, urls[3])  # evicts urls[1]
+
+    assert broker.urls_fetched() == [urls[0], urls[1], urls[2], urls[3]]
+
+    _fetch(tools, urls[2])  # still cached
+    assert len(broker.calls) == 4
+    _fetch(tools, urls[1])  # evicted, so refetched
+    assert broker.urls_fetched()[-1] == urls[1]
+    assert len(broker.calls) == 5
+
+
+def test_tools_web_fetch_does_not_cache_an_oversized_body() -> None:
+    broker = _PageBroker({"https://example.com": "<p>" + "x" * 200 + "</p>"})
+    tools = Tools(
+        config={"web_fetch": {"max_response_bytes": 32}},
+        broker=broker,  # type: ignore[arg-type]
+    )
+
+    _fetch(tools, "https://example.com")
+    _fetch(tools, "https://example.com")
+
+    assert len(broker.calls) == 2
+
+
+def test_tools_web_fetch_reset_task_state_clears_the_cache() -> None:
+    broker = _PageBroker({"https://example.com": "<p>hello</p>"})
+    tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
+
+    _fetch(tools, "https://example.com")
+    _fetch(tools, "https://example.com")
+    assert len(broker.calls) == 1
+
+    tools.reset_task_state("next-task")
+    _fetch(tools, "https://example.com")
+
+    assert len(broker.calls) == 2
+
+
+def test_tools_web_fetch_minimizes_response_headers() -> None:
+    broker = _recording_broker(
+        {
+            "success": True,
+            "status_code": 200,
+            "headers": {
+                "Content-Type": "text/html; charset=utf-8",
+                "Content-Length": "42",
+                "LAST-MODIFIED": "Wed, 21 Oct 2015 07:28:00 GMT",
+                "Set-Cookie": "session=secret",
+                "Server": "nginx",
+                "X-Request-Id": "abc123",
+            },
+            "body": "<p>hi</p>",
+            "truncated": False,
+        }
+    )
+    tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
+
+    payload = _fetch(tools, "https://example.com")
+
+    assert payload["headers"] == {
+        "content-type": "text/html; charset=utf-8",
+        "content-length": "42",
+        "last-modified": "Wed, 21 Oct 2015 07:28:00 GMT",
+    }
+
+
+def test_tools_web_fetch_clamps_max_chars_to_the_configured_ceiling() -> None:
+    broker = _recording_broker(
+        {
+            "success": True,
+            "status_code": 200,
+            "headers": {"Content-Type": "text/plain"},
+            "body": "y" * 500,
+            "truncated": False,
+        }
+    )
+    tools = Tools(
+        config={"web_fetch": {"max_output_chars": 50}},
+        broker=broker,  # type: ignore[arg-type]
+    )
+
+    payload = _fetch(tools, "https://example.com", extract="raw", max_chars=400)
+
+    assert payload["max_chars_clamped_to"] == 50
+    assert payload["chars_returned"] == 50
+    assert payload["has_more"] is True
+
+
+def test_tools_web_fetch_falls_back_to_the_default_ceiling_without_config() -> None:
+    """A host predating `web_fetch.max_output_chars` must not break the guest."""
+    broker = _recording_broker(
+        {
+            "success": True,
+            "status_code": 200,
+            "headers": {"Content-Type": "text/plain"},
+            "body": "z" * 30000,
+            "truncated": False,
+        }
+    )
+    tools = Tools(config={"web_fetch": {"max_response_bytes": 524288}}, broker=broker)  # type: ignore[arg-type]
+
+    payload = _fetch(tools, "https://example.com", extract="raw", max_chars=25000)
+
+    assert payload["max_chars_clamped_to"] == 20000
+    assert payload["chars_returned"] == 20000
+
+
+def test_tools_web_fetch_passes_a_broker_denial_through_unchanged() -> None:
+    denial = {
+        "success": False,
+        "error": "policy_denied",
+        "reason": "host 127.0.0.1 is not public",
+        "requested_method": "GET",
+        "requested_url": "http://127.0.0.1/private",
+    }
+    broker = _recording_broker(denial)
+    tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
+
+    result = tools.execute(
+        ToolCall(tool="web_fetch", args={"url": "http://127.0.0.1/private", "extract": "text"})
+    )
+
+    assert result.exit_code == 1
+    assert result.stderr == ""
+    assert _unwrap_data(result.stdout) == denial
+
+
+def test_tools_web_fetch_does_not_cache_a_failed_fetch() -> None:
+    broker = _recording_broker({"success": False, "error": "Timeout", "detail": "slow"})
+    tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
+
+    tools.execute(ToolCall(tool="web_fetch", args={"url": "https://example.com"}))
+    tools.execute(ToolCall(tool="web_fetch", args={"url": "https://example.com"}))
+
+    assert len(broker.calls) == 2
+
+
+def test_tools_web_fetch_schema_documents_the_reading_arguments() -> None:
+    schema = next(item for item in Tools(config={}).schema() if item["name"] == "web_fetch")
+
+    properties = schema["parameters"]["properties"]
+    assert set(properties) == {"url", "extract", "offset", "max_chars", "find"}
+    assert properties["extract"]["enum"] == ["raw", "text", "markdown"]
+    assert schema["parameters"]["required"] == ["url"]
+    assert schema["parameters"]["additionalProperties"] is False

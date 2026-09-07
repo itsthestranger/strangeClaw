@@ -154,11 +154,19 @@ was omitted and naming a retrieval command, and the full stream is written to
 scratch: cleared at task start and on stop, and excluded from the `done.files`
 export so a multi-megabyte log never leaves the sandbox as a deliverable.
 
-`web_fetch` is intentionally a pass-through tool: the broker returns
-`status_code`, `headers`, decoded UTF-8 `body`, and `truncated`. The host does
-not parse or summarize fetched content. If the guest wants readable text or
-markdown from a fetched page, it extracts it itself with the stdlib-only
-`agent/textextract.py` (`html.parser`, no new rootfs dependency).
+`web_fetch` is intentionally a pass-through tool *on the host side*: the broker
+returns `status_code`, `headers`, decoded UTF-8 `body`, and `truncated`, and the
+host does not parse or summarize fetched content.
+
+Everything above that happens in the guest. The tool's `extract`
+(`text`/`markdown`/`raw`), `offset`, `max_chars`, and `find` arguments select
+what of a fetched page enters the observation: extraction runs in the sandbox
+with the stdlib-only `agent/textextract.py` (`html.parser`, no new rootfs
+dependency), and the guest keeps a three-entry LRU cache of fetched pages so
+paging or searching one document costs a single broker call. The cache lives in
+guest memory, is bounded by `web_fetch.max_response_bytes` per entry, and is
+cleared by `Tools.reset_task_state()` along with the shell spills. `extract: raw`
+with no reading arguments returns the broker's envelope unchanged.
 
 ## Skills
 

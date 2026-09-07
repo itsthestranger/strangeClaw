@@ -1968,6 +1968,7 @@ def _sanitize_agent_config_for_mmds(config: Mapping[str, Any]) -> dict[str, Any]
     else:
         web_fetch = {}
     web_fetch.setdefault("max_response_bytes", 524288)
+    web_fetch.setdefault("max_output_chars", 20000)
 
     skills_raw = config.get("skills")
     skills: dict[str, Any]

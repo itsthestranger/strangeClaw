@@ -446,7 +446,7 @@ def _validate_web_search_optional_fields(config: dict[str, Any]) -> None:
 def _validate_web_fetch_optional_fields(config: dict[str, Any]) -> None:
     web_fetch = config.get("web_fetch")
     if web_fetch is None:
-        config["web_fetch"] = {"max_response_bytes": 524288}
+        config["web_fetch"] = {"max_response_bytes": 524288, "max_output_chars": 20000}
         return
     if not isinstance(web_fetch, dict):
         raise ConfigError("Config field web_fetch must be a mapping.")
@@ -469,6 +469,17 @@ def _validate_web_fetch_optional_fields(config: dict[str, Any]) -> None:
             "Config field web_fetch.max_response_bytes must be greater than zero."
         )
     web_fetch["max_response_bytes"] = max_response_bytes
+
+    max_output_chars_raw = web_fetch.get("max_output_chars", 20000)
+    if isinstance(max_output_chars_raw, bool):
+        raise ConfigError("Config field web_fetch.max_output_chars must be an integer.")
+    try:
+        max_output_chars = int(max_output_chars_raw)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError("Config field web_fetch.max_output_chars must be an integer.") from exc
+    if max_output_chars <= 0:
+        raise ConfigError("Config field web_fetch.max_output_chars must be greater than zero.")
+    web_fetch["max_output_chars"] = max_output_chars
 
 
 def _validate_skills_optional_fields(config: dict[str, Any]) -> None:

@@ -202,15 +202,48 @@ search:
 
 ## Web Fetch
 
-`web_fetch` returns the raw HTTP response as decoded text:
+The host broker returns the raw HTTP response as decoded text; the guest decides
+how to read it.
 
 ```yaml
 web_fetch:
-  max_response_bytes: 524288
+  max_response_bytes: 524288   # bytes retained from the response body
+  max_output_chars: 20000      # ceiling on characters returned to the model per call
 ```
 
-The model receives `success`, `status_code`, `headers`, `body`, and
-`truncated`.
+`max_response_bytes` caps what the broker retains; `max_output_chars` caps what
+one tool call may put in front of the model. The per-call default is
+`shell.max_output_chars`, so both tools answer to one number; a call asking for
+more than `max_output_chars` is clamped to it and told so via
+`max_chars_clamped_to` in the observation.
+
+The tool takes `url` plus four reading arguments, all handled inside the
+sandbox:
+
+- `extract`: `text` (default), `markdown`, or `raw`. `text` and `markdown` run
+  the stdlib HTML extractor (`agent/textextract.py`) over the body, resolving
+  relative links against the fetched URL; `raw` returns the body untouched.
+- `offset`: character offset into the extracted text to start reading at.
+- `max_chars`: how much to return, bounded as above.
+- `find`: a case-insensitive literal substring (1–200 characters). Returns up to
+  10 windows of ±300 characters around each match, each with its `char_offset`,
+  in place of `body`. `offset` sets where the search starts.
+
+The model receives `success`, `status_code`, `headers`, `extract`, `offset`,
+`chars_returned`, `total_chars`, `has_more`, `truncated_by_broker`, and `body`
+(or `matches`). `headers` is minimized to `content-type`, `content-length`, and
+`last-modified`; the rest is token cost the model cannot act on. A broker
+failure envelope is passed through unchanged.
+
+`extract: raw` with no reading arguments returns the broker's envelope verbatim
+(`success`, `status_code`, `headers`, `body`, `truncated`), which is what
+`web_fetch` returned before the reading arguments existed.
+
+Fetched pages are cached in the guest: at most three URLs, each within
+`max_response_bytes`, evicted least-recently-used, and cleared at every task
+boundary. Paging or searching a URL already read makes no broker call, so a
+document cannot change under you mid-read. Nothing about the cache crosses the
+host/guest boundary.
 
 ## External API Integrations
 
