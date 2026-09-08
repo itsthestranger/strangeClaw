@@ -20,7 +20,11 @@ LLM provider access. The guest owns the agent loop and enabled tools.
 
 The coordinator owns VM lifecycle. Task workers drive one task at a time and do
 not stop the session VM when a task completes. `stop_session` and coordinator
-shutdown stop the VM explicitly.
+shutdown stop the VM explicitly: the sandbox first sends the guest a `stop`
+event and gives it a few seconds to exit on its own, then closes the vsock and
+shuts the VM down. An idle guest whose transport closes anyway exits quietly;
+the `=== STRANGECLAW GUEST FATAL ===` console marker is reserved for a crash
+during a task.
 
 ## Guest Internet
 

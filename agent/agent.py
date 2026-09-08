@@ -649,7 +649,16 @@ class Agent:
 
     def _wait_for_task_event(self) -> dict[str, Any] | None:
         while True:
-            event = self._transport.receive()
+            try:
+                event = self._transport.receive()
+            except RuntimeError as exc:
+                # The host closed the transport while no task was running. There
+                # is nothing to finish and nobody left to report to, so this is a
+                # clean exit, not a crash: letting it propagate would print the
+                # guest FATAL marker on every host-initiated shutdown. A transport
+                # failure during a task still propagates.
+                LOGGER.info("Transport closed while idle (%s); exiting.", exc)
+                return None
             if event is None:
                 continue
             event_type = event.get("type")

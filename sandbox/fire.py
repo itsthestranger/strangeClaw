@@ -970,6 +970,7 @@ class FireSandbox:
         self._console_log_path: Path | None = None
         self._session_temp_dir: Path | None = None
         self._rootfs_copy_path: Path | None = None
+        self._guest_exit_grace_seconds = 3.0
         self._session_id: str | None = None
         self._allocation: TapNetworkAllocation | None = None
         self._guest_cid: int | None = None
@@ -1110,6 +1111,7 @@ class FireSandbox:
             return
         self._stopping = True
         try:
+            self._safe_teardown_step(self._request_guest_exit)
             self._safe_teardown_step(self._close_vsock_conn)
             self._safe_teardown_step(self._graceful_shutdown_process)
             self._safe_teardown_step(self._export_firecracker_log_artifact)
@@ -1426,6 +1428,25 @@ class FireSandbox:
         line = self._recv_buffer[: newline_index + 1]
         self._recv_buffer = self._recv_buffer[newline_index + 1 :]
         return line
+
+    def _request_guest_exit(self) -> None:
+        """Ask the guest to exit before the vsock is closed under it.
+
+        An idle guest leaves `run_forever` cleanly on a `stop` event, and the VM
+        reboots once the agent process ends. Closing the vsock first instead
+        makes the guest's blocking receive raise, which its entrypoint reports as
+        `=== STRANGECLAW GUEST FATAL ===` on every clean `/exit`, burying the one
+        crash signal the operator has from inside the VM. This is best-effort: a
+        guest busy in a task may not read the event within the grace period, and
+        the VM lifecycle teardown that follows stays the authoritative shutdown.
+        """
+        if self._vsock_conn is None or self._process is None:
+            return
+        try:
+            self.send({"type": "stop"})
+        except Exception:
+            return
+        self._wait_for_process_exit(timeout_seconds=self._guest_exit_grace_seconds)
 
     def _close_vsock_conn(self) -> None:
         if self._vsock_conn is None:

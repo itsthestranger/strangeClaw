@@ -9,6 +9,12 @@ Pre-1.0 semantic versioning: minor versions may add features.
   served from the guest-side cache and no broker call was made, so paging cost
   is visible in a session journal.
 
+### Fixed
+- A clean `/exit` on an idle Fire session no longer prints
+  `=== STRANGECLAW GUEST FATAL ===` to the guest console. The sandbox sends the
+  guest a `stop` event and waits briefly for it to exit before closing the
+  vsock, and the guest treats a transport closed while idle as a clean exit.
+
 ## [0.3.0] - 2026-09-07
 
 ### Added
