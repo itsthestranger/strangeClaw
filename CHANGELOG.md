@@ -13,6 +13,11 @@ Pre-1.0 semantic versioning: minor versions may add features.
   roots default to `/output`, `/workspace` and `/tmp/strangeclaw-work`; Yolo
   roots default to `<cwd>/workspace` plus the session outputs directory, never
   the home directory.
+- `agent/shell_sessions.py`, a background process manager: long-running
+  commands run as detached process groups the agent can start, poll for new
+  output, write to, list and kill. Output sits in a bounded ring that reports
+  dropped bytes, pty mode is available, and a watchdog kills a session that
+  outlives its wall-clock limit. The tools that expose it come with K2.6.
 - `web_fetch` read observations carry `from_cache`, true when the page was
   served from the guest-side cache and no broker call was made, so paging cost
   is visible in a session journal.

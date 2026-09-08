@@ -65,4 +65,5 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 markers = [
   "live: opt-in test that requires real credentials/network access; skipped unless STRANGECLAW_LIVE_TESTS=1",
+  "slow: test that takes more than a second of wall time (timeouts, watchdogs, large output)",
 ]
