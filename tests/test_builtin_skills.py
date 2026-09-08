@@ -12,39 +12,32 @@ def _skills_root() -> Path:
 
 
 def test_repository_skills_are_discoverable() -> None:
-    skills = Skills(str(_skills_root()))
-    assert skills.index() == [
-        {
-            "name": "github",
-            "description": (
-                "Work with the GitHub REST API using configured auth, issues, "
-                "pull requests, and repository contents."
-            ),
-        },
-        {
-            "name": "notion",
-            "description": (
-                "Work with the Notion API using configured auth, databases, "
-                "data sources, pages, search, querying, and updates."
-            ),
-        },
-        {
-            "name": "web-research",
-            "description": (
-                "Research a topic by formulating searches, evaluating results, "
-                "and synthesizing well-sourced findings."
-            ),
-        },
-    ]
+    """Every `skills/<name>/SKILL.md` is in the index, sorted, with a usable description.
 
-    doc = skills.get_doc("web-research")
-    assert doc["files"] == []
-    skill_md = doc["skill_md"]
-    assert "`web_search`" in skill_md
-    assert "`web_fetch`" in skill_md
-    assert "Source Evaluation" in skill_md
-    assert "Iterate" in skill_md or "iterate" in skill_md
-    assert "Synthesis Format" in skill_md
+    Derived from the directory rather than a hardcoded list so adding a skill
+    does not break this test; the per-skill content checks live in the
+    per-skill test modules.
+    """
+    skills = Skills(str(_skills_root()))
+    index = skills.index()
+
+    expected_names = sorted(path.parent.name for path in _skills_root().glob("*/SKILL.md"))
+    assert expected_names, "no bundled skills found"
+    assert [entry["name"] for entry in index] == expected_names
+    for entry in index:
+        assert set(entry) == {"name", "description"}
+        assert entry["description"].strip()
+        assert len(entry["description"]) <= 300
+
+    by_name = {entry["name"]: entry["description"] for entry in index}
+    assert by_name["github"] == (
+        "Work with the GitHub REST API using configured auth, issues, "
+        "pull requests, and repository contents."
+    )
+    assert by_name["web-research"] == (
+        "Research a topic by formulating searches, evaluating results, "
+        "and synthesizing well-sourced findings."
+    )
 
 
 def test_repository_notion_skill_is_self_contained() -> None:

@@ -12,6 +12,9 @@ Pre-1.0 semantic versioning: minor versions may add features.
   chars, optional `description` up to 200) with an `allow_free_text` flag,
   default true. The `clarification` message carries a structured `content`
   object when options are given and the plain question string otherwise.
+- `skill-creator` skill: `scripts/init_skill.py` scaffolds a minimal valid
+  skill directory and `scripts/quick_validate.py` checks frontmatter,
+  description length, leftover placeholders and bundled-file references.
 
 ### Changed
 - `agent_read_skill_file` pages skill reference files instead of hard-truncating
