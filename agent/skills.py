@@ -61,13 +61,31 @@ class Skills:
             "files": list(definition.files),
         }
 
-    def read_file(self, skill_name: str, relative_path: str) -> str:
-        """Stage 3 — execution-time file read with traversal protection."""
+    def read_file(
+        self,
+        skill_name: str,
+        relative_path: str,
+        *,
+        offset: int = 0,
+        max_chars: int | None = None,
+    ) -> tuple[str, int, bool]:
+        """Stage 3 — execution-time file read with traversal protection.
+
+        Returns ``(chunk, total_chars, has_more)``. ``max_chars`` defaults to
+        the configured ``max_file_chars`` when omitted. An ``offset`` at or
+        beyond the end of the file returns an empty chunk with ``has_more``
+        false.
+        """
         definition = self._skills.get(skill_name)
         if definition is None:
             raise SkillsError(f"Unknown skill: {skill_name}")
         if not isinstance(relative_path, str) or not relative_path.strip():
             raise SkillsError("relative_path must be a non-empty string.")
+        if offset < 0:
+            raise SkillsError("offset must be non-negative.")
+        limit = self._max_file_chars if max_chars is None else max_chars
+        if limit <= 0:
+            raise SkillsError("max_chars must be greater than zero.")
 
         requested = Path(relative_path.strip())
         if requested.is_absolute():
@@ -87,12 +105,10 @@ class Skills:
         except UnicodeDecodeError as exc:
             raise SkillsError(f"Skill file is not UTF-8 decodable: {relative_path}") from exc
 
-        if len(content) <= self._max_file_chars:
-            return content
-        return (
-            f"{content[: self._max_file_chars]}\n\n"
-            f"[... truncated, original {len(content)} chars ...]"
-        )
+        total_chars = len(content)
+        chunk = content[offset : offset + limit]
+        has_more = offset + len(chunk) < total_chars
+        return chunk, total_chars, has_more
 
     def _discover(self, skills_dir: Path) -> dict[str, SkillDefinition]:
         discovered: dict[str, SkillDefinition] = {}

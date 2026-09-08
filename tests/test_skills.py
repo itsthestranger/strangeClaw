@@ -137,7 +137,7 @@ def test_skills_manifest_uses_standard_subdirectories_only(tmp_path: Path) -> No
     ]
 
 
-def test_read_file_returns_content_and_truncates(tmp_path: Path) -> None:
+def test_read_file_returns_content_and_pages_by_default_max_chars(tmp_path: Path) -> None:
     skill_dir = _write_skill(
         tmp_path,
         "skill",
@@ -150,8 +150,92 @@ def test_read_file_returns_content_and_truncates(tmp_path: Path) -> None:
     content_path.write_text("abcdef", encoding="utf-8")
 
     skills = Skills(str(tmp_path), max_file_chars=4)
-    expected = "abcd\n\n[... truncated, original 6 chars ...]"
-    assert skills.read_file("reader", "references/data.txt") == expected
+    chunk, total_chars, has_more = skills.read_file("reader", "references/data.txt")
+    assert chunk == "abcd"
+    assert total_chars == 6
+    assert has_more is True
+
+    chunk2, total_chars2, has_more2 = skills.read_file("reader", "references/data.txt", offset=4)
+    assert chunk2 == "ef"
+    assert total_chars2 == 6
+    assert has_more2 is False
+
+
+def test_read_file_pages_full_file_across_three_pages(tmp_path: Path) -> None:
+    skill_dir = _write_skill(
+        tmp_path,
+        "skill",
+        name="reader",
+        description="Read files",
+        body="Body.",
+    )
+    (skill_dir / "references").mkdir()
+    content_path = skill_dir / "references" / "big.txt"
+    original = "".join(f"{i % 10}" for i in range(50000))
+    content_path.write_text(original, encoding="utf-8")
+
+    skills = Skills(str(tmp_path))
+    page_size = 20000
+    reconstructed = ""
+    offset = 0
+    pages_read = 0
+    while True:
+        chunk, total_chars, has_more = skills.read_file(
+            "reader", "references/big.txt", offset=offset, max_chars=page_size
+        )
+        reconstructed += chunk
+        pages_read += 1
+        assert total_chars == 50000
+        offset += len(chunk)
+        if not has_more:
+            break
+
+    assert pages_read == 3
+    assert reconstructed == original
+
+
+def test_read_file_offset_beyond_end_returns_empty_chunk(tmp_path: Path) -> None:
+    skill_dir = _write_skill(
+        tmp_path,
+        "skill",
+        name="reader",
+        description="Read files",
+        body="Body.",
+    )
+    (skill_dir / "references").mkdir()
+    content_path = skill_dir / "references" / "data.txt"
+    content_path.write_text("abcdef", encoding="utf-8")
+
+    skills = Skills(str(tmp_path))
+    chunk, total_chars, has_more = skills.read_file("reader", "references/data.txt", offset=1000)
+    assert chunk == ""
+    assert total_chars == 6
+    assert has_more is False
+
+
+def test_read_file_rejects_negative_offset_and_non_positive_max_chars(
+    tmp_path: Path,
+) -> None:
+    skill_dir = _write_skill(
+        tmp_path,
+        "skill",
+        name="reader",
+        description="Read files",
+        body="Body.",
+    )
+    (skill_dir / "references").mkdir()
+    content_path = skill_dir / "references" / "data.txt"
+    content_path.write_text("abcdef", encoding="utf-8")
+
+    skills = Skills(str(tmp_path))
+    with pytest.raises(SkillsError, match="offset must be non-negative"):
+        skills.read_file("reader", "references/data.txt", offset=-1)
+
+    with pytest.raises(SkillsError, match="max_chars must be greater than zero"):
+        skills.read_file("reader", "references/data.txt", max_chars=0)
+
+    with pytest.raises(SkillsError, match="max_chars must be greater than zero"):
+        skills.read_file("reader", "references/data.txt", max_chars=-5)
 
 
 def test_read_file_rejects_traversal_absolute_and_missing_paths(tmp_path: Path) -> None:

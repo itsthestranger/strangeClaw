@@ -389,7 +389,10 @@ skills:
 ```
 
 Skills are loaded from `skills.directory`. Reference files read through
-`agent_read_skill_file` are truncated at `max_file_chars`.
+`agent_read_skill_file` are paged: each call returns up to `max_file_chars`
+characters starting at `offset` (both optional, default `0` and
+`max_file_chars`), and the observation's `has_more`/`total_chars` tell the
+model whether to read another page.
 
 ## Subagents
 

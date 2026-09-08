@@ -9,6 +9,11 @@ Pre-1.0 semantic versioning: minor versions may add features.
   served from the guest-side cache and no broker call was made, so paging cost
   is visible in a session journal.
 
+### Changed
+- `agent_read_skill_file` pages skill reference files instead of hard-truncating
+  them: optional `offset` and `max_chars` select the window, and the observation
+  reports `offset`, `chars_returned`, `total_chars` and `has_more`.
+
 ### Fixed
 - A clean `/exit` on an idle Fire session no longer prints
   `=== STRANGECLAW GUEST FATAL ===` to the guest console. The sandbox sends the

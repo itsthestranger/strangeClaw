@@ -1130,6 +1130,10 @@ def test_agent_stage3_read_skill_file_allows_activated_skill(tmp_path: Path) -> 
     assert read_events
     assert read_events[0]["result"]["exit_code"] == 0
     assert "skill-reference-content" in read_events[0]["result"]["stdout"]
+    assert read_events[0]["result"]["offset"] == 0
+    assert read_events[0]["result"]["chars_returned"] == len(read_events[0]["result"]["stdout"])
+    assert read_events[0]["result"]["total_chars"] == read_events[0]["result"]["chars_returned"]
+    assert read_events[0]["result"]["has_more"] is False
 
 
 def test_agent_replans_when_plan_references_unknown_skill() -> None:

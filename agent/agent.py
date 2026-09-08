@@ -195,12 +195,20 @@ _CONTROL_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": _CONTROL_TOOL_READ_SKILL_FILE,
-        "description": "Read a bundled file from an activated skill by relative path.",
+        "description": (
+            "Read a bundled file from an activated skill by relative path. "
+            "Supports paging via optional args.offset (character offset, "
+            "default 0) and args.max_chars (default the configured "
+            "max_file_chars); the observation reports offset, chars_returned, "
+            "total_chars, and has_more."
+        ),
         "parameters": {
             "type": "object",
             "properties": {
                 "skill": {"type": "string"},
                 "path": {"type": "string"},
+                "offset": {"type": "integer"},
+                "max_chars": {"type": "integer"},
             },
             "required": ["skill", "path"],
             "additionalProperties": False,
@@ -1088,23 +1096,34 @@ class Agent:
         if control_tool == _CONTROL_TOOL_READ_SKILL_FILE:
             skill_raw = decision.args.get("skill")
             path_raw = decision.args.get("path")
+            offset_raw = decision.args.get("offset", 0)
+            max_chars_raw = decision.args.get("max_chars")
+            offset_valid = not isinstance(offset_raw, bool) and isinstance(offset_raw, int)
+            max_chars_valid = max_chars_raw is None or (
+                not isinstance(max_chars_raw, bool) and isinstance(max_chars_raw, int)
+            )
             if (
                 not isinstance(skill_raw, str)
                 or not skill_raw
                 or not isinstance(path_raw, str)
                 or not path_raw
+                or not offset_valid
+                or not max_chars_valid
             ):
                 error_event = self._emit_control_action_error(
                     tool=control_tool,
                     args=decision.args,
                     message=(
                         "agent_read_skill_file requires args.skill and args.path "
-                        "as non-empty strings."
+                        "as non-empty strings, and optional args.offset/args.max_chars "
+                        "as integers."
                     ),
                 )
                 return {"done": False, "plan": current_plan, "observation": error_event}
             skill_name = skill_raw
             relative_path = path_raw
+            offset = offset_raw
+            max_chars = max_chars_raw
             if skill_name not in activated_skills:
                 denied_event = self._emit_control_action_error(
                     tool=control_tool,
@@ -1116,20 +1135,37 @@ class Agent:
                 )
                 return {"done": False, "plan": current_plan, "observation": denied_event}
             read_result: ToolResult
+            chunk = ""
+            total_chars = 0
+            has_more = False
             try:
-                content = self._skills.read_file(skill_name, relative_path)
-                read_result = ToolResult(exit_code=0, stdout=content, stderr="")
+                chunk, total_chars, has_more = self._skills.read_file(
+                    skill_name, relative_path, offset=offset, max_chars=max_chars
+                )
+                read_result = ToolResult(exit_code=0, stdout=chunk, stderr="")
             except SkillsError as exc:
                 read_result = ToolResult(
                     exit_code=1,
                     stdout="",
                     stderr=f"Skill file read error: {exc}",
                 )
+            result_payload: dict[str, Any] = {
+                **asdict(read_result),
+                "offset": offset,
+                "chars_returned": len(chunk),
+                "total_chars": total_chars,
+                "has_more": has_more,
+            }
             action_event = {
                 "type": "action",
                 "tool": _CONTROL_TOOL_READ_SKILL_FILE,
-                "args": {"skill": skill_name, "path": relative_path},
-                "result": asdict(read_result),
+                "args": {
+                    "skill": skill_name,
+                    "path": relative_path,
+                    "offset": offset,
+                    "max_chars": max_chars,
+                },
+                "result": result_payload,
             }
             self._send(action_event)
             return {"done": False, "plan": current_plan, "observation": action_event}
