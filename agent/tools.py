@@ -582,11 +582,11 @@ class Tools:
         return {
             "name": "web_fetch",
             "description": (
-                "Fetches url with GET through the host broker. "
+                "GET url through the host broker. "
                 "On success stdout holds JSON between DATA markers: {status_code, "
                 "headers, extract, offset, chars_returned, total_chars, has_more, "
-                "truncated_by_broker, body}. Default extract=text strips the HTML; "
-                "markdown keeps links, raw gives the untouched body. While has_more, "
+                "truncated_by_broker, from_cache, body}. Default extract=text strips the "
+                "HTML; markdown keeps links, raw gives the untouched body. While has_more, "
                 "re-read the same url with offset, or jump there with find. Repeat "
                 "reads are cached. On failure stdout holds the broker's error JSON; "
                 "for policy_denied, do not retry the same URL — report reason, "
@@ -727,6 +727,7 @@ class Tools:
         if error is not None:
             return ToolResult(exit_code=1, stdout="", stderr=error)
 
+        from_cache = target_url in self._web_fetch_cache
         outcome = self._web_fetch_page(target_url)
         if isinstance(outcome, ToolResult):
             return outcome
@@ -770,6 +771,7 @@ class Tools:
             "total_chars": len(text),
             "has_more": has_more,
             "truncated_by_broker": outcome.get("truncated") is True,
+            "from_cache": from_cache,
         }
         if clamped_to is not None:
             observation["max_chars_clamped_to"] = clamped_to

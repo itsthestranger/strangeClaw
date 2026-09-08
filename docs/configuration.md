@@ -283,8 +283,10 @@ sandbox:
   in place of `body`. `offset` sets where the search starts.
 
 The model receives `success`, `status_code`, `headers`, `extract`, `offset`,
-`chars_returned`, `total_chars`, `has_more`, `truncated_by_broker`, and `body`
-(or `matches`). `headers` is minimized to `content-type`, `content-length`, and
+`chars_returned`, `total_chars`, `has_more`, `truncated_by_broker`,
+`from_cache`, and `body` (or `matches`). `from_cache` is true when the page
+came from the guest-side cache, so a paging or `find` call that made no broker
+call says so in the journal. `headers` is minimized to `content-type`, `content-length`, and
 `last-modified`; the rest is token cost the model cannot act on. A broker
 failure envelope is passed through unchanged.
 

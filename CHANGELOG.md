@@ -2,6 +2,13 @@
 
 Pre-1.0 semantic versioning: minor versions may add features.
 
+## [Unreleased]
+
+### Added
+- `web_fetch` read observations carry `from_cache`, true when the page was
+  served from the guest-side cache and no broker call was made, so paging cost
+  is visible in a session journal.
+
 ## [0.3.0] - 2026-09-07
 
 ### Added
