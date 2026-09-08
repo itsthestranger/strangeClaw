@@ -65,7 +65,9 @@ EXECUTION_SYSTEM_PROMPT = (
     "For stage-3 skill references, use tool='agent_read_skill_file' "
     "with args.skill and args.path. "
     "For done use args.reply. For clarify use args.question. "
-    "For replan you may set args.feedback."
+    "For replan you may set args.feedback. "
+    "Clarify may also offer args.options (2-6 short tappable choices) and "
+    "set args.allow_free_text to say whether an open-ended reply is still accepted."
 )
 
 # Execution-loop invariants:
@@ -177,10 +179,32 @@ _CONTROL_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
     {
         "name": _CONTROL_TOOL_CLARIFY,
-        "description": "Ask the user a clarification question before continuing.",
+        "description": (
+            "Ask the user a clarification question before continuing. Optionally offer "
+            "2-6 short tappable options (each a label up to 60 chars, with an optional "
+            "description up to 200 chars); set allow_free_text (default true) to say "
+            "whether an open-ended reply is also accepted."
+        ),
         "parameters": {
             "type": "object",
-            "properties": {"question": {"type": "string"}},
+            "properties": {
+                "question": {"type": "string"},
+                "options": {
+                    "type": "array",
+                    "minItems": 2,
+                    "maxItems": 6,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "label": {"type": "string", "maxLength": 60},
+                            "description": {"type": "string", "maxLength": 200},
+                        },
+                        "required": ["label"],
+                        "additionalProperties": False,
+                    },
+                },
+                "allow_free_text": {"type": "boolean"},
+            },
             "additionalProperties": False,
         },
     },
@@ -216,6 +240,61 @@ _CONTROL_TOOL_SCHEMAS: list[dict[str, Any]] = [
     },
 ]
 _CONTROL_TOOL_NAMES = {schema["name"] for schema in _CONTROL_TOOL_SCHEMAS}
+
+_CLARIFY_OPTIONS_MIN = 2
+_CLARIFY_OPTIONS_MAX = 6
+_CLARIFY_OPTION_LABEL_MAX_LEN = 60
+_CLARIFY_OPTION_DESCRIPTION_MAX_LEN = 200
+
+
+def _validate_clarify_options(options_raw: Any) -> list[dict[str, str]] | str:
+    """Validate ``agent_clarify`` ``args.options``.
+
+    Returns the parsed option list on success, or an error message string on
+    failure -- callers route the error through the same
+    ``_emit_control_action_error`` path used for every other malformed
+    control-tool argument.
+    """
+    if not isinstance(options_raw, list):
+        return "agent_clarify args.options must be an array when provided."
+    if not (_CLARIFY_OPTIONS_MIN <= len(options_raw) <= _CLARIFY_OPTIONS_MAX):
+        return (
+            f"agent_clarify args.options must have between {_CLARIFY_OPTIONS_MIN} "
+            f"and {_CLARIFY_OPTIONS_MAX} items."
+        )
+    parsed: list[dict[str, str]] = []
+    seen_labels: set[str] = set()
+    for index, item in enumerate(options_raw):
+        if not isinstance(item, dict):
+            return f"agent_clarify args.options[{index}] must be an object."
+        label = item.get("label")
+        if not isinstance(label, str) or not label.strip():
+            return f"agent_clarify args.options[{index}].label must be a non-empty string."
+        if len(label) > _CLARIFY_OPTION_LABEL_MAX_LEN:
+            return (
+                f"agent_clarify args.options[{index}].label must be at most "
+                f"{_CLARIFY_OPTION_LABEL_MAX_LEN} characters."
+            )
+        if label in seen_labels:
+            return f"agent_clarify args.options labels must be unique: {label!r} is repeated."
+        seen_labels.add(label)
+        entry: dict[str, str] = {"label": label}
+        description = item.get("description")
+        if description is not None:
+            if not isinstance(description, str):
+                return (
+                    f"agent_clarify args.options[{index}].description must be a string "
+                    "when provided."
+                )
+            if len(description) > _CLARIFY_OPTION_DESCRIPTION_MAX_LEN:
+                return (
+                    f"agent_clarify args.options[{index}].description must be at most "
+                    f"{_CLARIFY_OPTION_DESCRIPTION_MAX_LEN} characters."
+                )
+            entry["description"] = description
+        parsed.append(entry)
+    return parsed
+
 
 _SPAWN_SUBAGENT_TOOL_NAME = "spawn_subagent"
 _SUBAGENT_EVENTS_SUMMARY_MAX = 50
@@ -1053,16 +1132,56 @@ class Agent:
                     message="agent_clarify args.question must be a string when provided.",
                 )
                 return {"done": False, "plan": current_plan, "observation": error_event}
-            self._send({"type": "message", "role": "clarification", "content": question})
+
+            options: list[dict[str, str]] | None = None
+            options_raw = decision.args.get("options")
+            if options_raw is not None:
+                parsed_options = _validate_clarify_options(options_raw)
+                if isinstance(parsed_options, str):
+                    error_event = self._emit_control_action_error(
+                        tool=control_tool,
+                        args=decision.args,
+                        message=parsed_options,
+                    )
+                    return {"done": False, "plan": current_plan, "observation": error_event}
+                options = parsed_options
+
+            allow_free_text_raw = decision.args.get("allow_free_text")
+            if allow_free_text_raw is None:
+                allow_free_text = True
+            elif isinstance(allow_free_text_raw, bool):
+                allow_free_text = allow_free_text_raw
+            else:
+                error_event = self._emit_control_action_error(
+                    tool=control_tool,
+                    args=decision.args,
+                    message="agent_clarify args.allow_free_text must be a boolean when provided.",
+                )
+                return {"done": False, "plan": current_plan, "observation": error_event}
+
+            content: str | dict[str, Any]
+            if options is not None:
+                content = {
+                    "question": question,
+                    "options": options,
+                    "allow_free_text": allow_free_text,
+                }
+            else:
+                content = question
+            self._send({"type": "message", "role": "clarification", "content": content})
             user_reply = self._wait_for_user_reply()
+            clarify_observation: dict[str, Any] = {
+                "type": "clarification",
+                "question": question,
+                "user_reply": user_reply.get("text", ""),
+            }
+            if options is not None:
+                clarify_observation["options"] = options
+                clarify_observation["allow_free_text"] = allow_free_text
             return {
                 "done": False,
                 "plan": current_plan,
-                "observation": {
-                    "type": "clarification",
-                    "question": question,
-                    "user_reply": user_reply.get("text", ""),
-                },
+                "observation": clarify_observation,
             }
 
         if control_tool == _CONTROL_TOOL_REPLAN:

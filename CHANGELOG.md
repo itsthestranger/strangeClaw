@@ -8,6 +8,10 @@ Pre-1.0 semantic versioning: minor versions may add features.
 - `web_fetch` read observations carry `from_cache`, true when the page was
   served from the guest-side cache and no broker call was made, so paging cost
   is visible in a session journal.
+- `agent_clarify` can offer two to six tappable options (`label` up to 60
+  chars, optional `description` up to 200) with an `allow_free_text` flag,
+  default true. The `clarification` message carries a structured `content`
+  object when options are given and the plain question string otherwise.
 
 ### Changed
 - `agent_read_skill_file` pages skill reference files instead of hard-truncating
