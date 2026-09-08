@@ -157,13 +157,7 @@ def test_run_persists_done_state_and_output_files(
     assert saved == {"goal": "x", "history": [1, 2]}
 
     output_path = (
-        tmp_path
-        / ".strangeclaw"
-        / "sessions"
-        / session_id
-        / "outputs"
-        / "nested"
-        / "out.txt"
+        tmp_path / ".strangeclaw" / "sessions" / session_id / "outputs" / "nested" / "out.txt"
     )
     assert output_path.read_bytes() == file_content
     assert sandbox.stop_calls == 1
@@ -329,8 +323,5 @@ def test_follow_up_task_uses_redacted_in_memory_state(
     rendered_follow_up = json.dumps(second_task["state"], ensure_ascii=True, sort_keys=True)
     assert secret not in rendered_follow_up
     assert second_task["state"]["llm"]["api_key"] == "[REDACTED]"
-    assert (
-        second_task["state"]["history"][0]["headers"]["Authorization"]
-        == "[REDACTED]"
-    )
+    assert second_task["state"]["history"][0]["headers"]["Authorization"] == "[REDACTED]"
     assert "plan" not in second_task["state"]

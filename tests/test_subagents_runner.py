@@ -169,9 +169,7 @@ def test_runner_returns_child_files_with_prefix(
 ) -> None:
     child_id = _fix_child_id(monkeypatch)
     out_file = tmp_path / "output" / "subagents" / child_id / "report.txt"
-    llm = _ScriptedLLM(
-        [_plan(), _shell(f"printf hello > {shlex.quote(str(out_file))}"), _done()]
-    )
+    llm = _ScriptedLLM([_plan(), _shell(f"printf hello > {shlex.quote(str(out_file))}"), _done()])
     runner = _make_runner(llm, tmp_path)
 
     envelope = runner.run(_request(max_iterations=5))
@@ -185,9 +183,7 @@ def test_runner_excludes_files_outside_child_dir(
 ) -> None:
     _fix_child_id(monkeypatch)
     outside = tmp_path / "outside.txt"
-    llm = _ScriptedLLM(
-        [_plan(), _shell(f"printf leak > {shlex.quote(str(outside))}"), _done()]
-    )
+    llm = _ScriptedLLM([_plan(), _shell(f"printf leak > {shlex.quote(str(outside))}"), _done()])
     runner = _make_runner(llm, tmp_path)
 
     envelope = runner.run(_request(max_iterations=5))
@@ -318,9 +314,7 @@ def test_journal_events_full_includes_event_types(tmp_path: Path) -> None:
 def test_collect_child_files_prefixes_paths() -> None:
     done = {"files": [{"path": "out.txt", "size_bytes": 3, "content_b64": "QUJD"}]}
     files = SubagentRunner._collect_child_files("abc123", done)
-    assert files == [
-        {"path": "subagents/abc123/out.txt", "size_bytes": 3, "content_b64": "QUJD"}
-    ]
+    assert files == [{"path": "subagents/abc123/out.txt", "size_bytes": 3, "content_b64": "QUJD"}]
 
 
 def _parent_config() -> dict[str, Any]:

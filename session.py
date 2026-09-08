@@ -63,6 +63,4 @@ def load(session_dir: Path) -> dict[str, Any] | None:
 
 def _validate_session_id(session_id: str) -> None:
     if not SESSION_ID_PATTERN.fullmatch(session_id):
-        raise SessionError(
-            "Invalid session_id. Allowed characters: letters, numbers, hyphen."
-        )
+        raise SessionError("Invalid session_id. Allowed characters: letters, numbers, hyphen.")

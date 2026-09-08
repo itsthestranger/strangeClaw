@@ -56,9 +56,7 @@ def test_host_service_server_dispatches_broker_and_llm_from_same_server() -> Non
     server.register("llm", lambda payload: {"llm": payload["action"]})
     client = BrokerClient(server)
 
-    assert client.call("broker", {"action": "list_integrations"}) == {
-        "broker": "list_integrations"
-    }
+    assert client.call("broker", {"action": "list_integrations"}) == {"broker": "list_integrations"}
     assert client.call("llm", {"action": "count_tokens"}) == {"llm": "count_tokens"}
 
 

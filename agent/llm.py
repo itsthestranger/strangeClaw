@@ -426,9 +426,7 @@ def _extract_native_tool_call(response: Any) -> tuple[ToolCall | None, str | Non
     content = _get_value(message, "content")
     if isinstance(content, list):
         tool_use_items = [
-            item
-            for item in content
-            if isinstance(item, dict) and item.get("type") == "tool_use"
+            item for item in content if isinstance(item, dict) and item.get("type") == "tool_use"
         ]
         if len(tool_use_items) != 1:
             return None, pending_reason or _tool_call_count_reason(len(tool_use_items))

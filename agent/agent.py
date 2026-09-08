@@ -302,8 +302,7 @@ CONTEXT_OVERFLOW_REPLY = (
 # Status shown to the user between the overflow and the retry, so a run that
 # suddenly loses detail from its history has a visible reason.
 OVERFLOW_COMPACTION_STATUS = (
-    "The model context overflowed. Compacting the run history and retrying this "
-    "turn once."
+    "The model context overflowed. Compacting the run history and retrying this turn once."
 )
 
 # Events kept raw by a forced compaction. The immediately preceding turns are
@@ -407,9 +406,7 @@ class Agent:
             if clarify_enabled
             else [s for s in _CONTROL_TOOL_SCHEMAS if s["name"] != _CONTROL_TOOL_CLARIFY]
         )
-        extra_action_schemas = (
-            [_SPAWN_SUBAGENT_SCHEMA] if self._subagents_enabled else []
-        )
+        extra_action_schemas = [_SPAWN_SUBAGENT_SCHEMA] if self._subagents_enabled else []
         self._execution_action_surface = _build_execution_action_surface(
             self._tools.schema(),
             control_schemas=control_schemas,
@@ -688,9 +685,7 @@ class Agent:
                     history.append(observation)
                 llm_runtime_error_count += 1
                 if llm_runtime_error_count >= self._max_iterations:
-                    raise AgentError(
-                        "LLM runtime failed repeatedly during planning."
-                    ) from exc
+                    raise AgentError("LLM runtime failed repeatedly during planning.") from exc
                 continue
             self._send({"type": "message", "role": "plan", "content": plan})
 
@@ -875,9 +870,7 @@ class Agent:
             raise ContextOverflowError(CONTEXT_OVERFLOW_REPLY) from exc
         if not compacted:
             raise ContextOverflowError(CONTEXT_OVERFLOW_REPLY) from error
-        self._send(
-            {"type": "message", "role": "status", "content": OVERFLOW_COMPACTION_STATUS}
-        )
+        self._send({"type": "message", "role": "status", "content": OVERFLOW_COMPACTION_STATUS})
 
     def _compact_history_for_overflow(self, history: list[dict[str, Any]]) -> bool:
         """Fold all but a short raw tail of ``history`` into the summary.
@@ -1176,18 +1169,14 @@ class Agent:
                 plan=current_plan,
             )
 
-        max_children = _read_pos_int_field(
-            self._subagents_settings, "max_children_per_task", 3
-        )
+        max_children = _read_pos_int_field(self._subagents_settings, "max_children_per_task", 3)
         if self._subagent_children_spawned >= max_children:
             return self._emit_subagent_observation(
                 args=args,
                 envelope={
                     "success": False,
                     "status": "invalid_request",
-                    "reason": (
-                        f"max_children_per_task ({max_children}) reached for this task."
-                    ),
+                    "reason": (f"max_children_per_task ({max_children}) reached for this task."),
                 },
                 plan=current_plan,
             )
@@ -1699,15 +1688,11 @@ def _build_execution_action_surface(
             raise AgentError("Execution action schema entry is missing a non-empty name.")
         name = name_raw.strip()
         if not _PROVIDER_SAFE_TOOL_NAME_RE.fullmatch(name):
-            raise AgentError(
-                f"Execution action schema name '{name}' is not provider-safe."
-            )
+            raise AgentError(f"Execution action schema name '{name}' is not provider-safe.")
         if name in seen_names:
             raise AgentError(f"Duplicate execution action schema name: {name}")
         if not isinstance(params, dict):
-            raise AgentError(
-                f"Execution action schema '{name}' is missing object parameters."
-            )
+            raise AgentError(f"Execution action schema '{name}' is missing object parameters.")
         description = schema.get("description")
         if not isinstance(description, str) or not description.strip():
             description = f"Run {name}."
@@ -1946,9 +1931,7 @@ def _load_agent_config_file(path: Path) -> dict[str, Any]:
     if "host_services" in parsed:
         host_services = parsed.get("host_services")
         if not isinstance(host_services, dict):
-            raise AgentError(
-                f"Agent config in {path} must contain host_services as an object."
-            )
+            raise AgentError(f"Agent config in {path} must contain host_services as an object.")
         return parsed
     raise AgentError(f"Agent config in {path} must contain an llm object or host_services object.")
 

@@ -34,7 +34,7 @@ def test_repository_skills_are_discoverable() -> None:
                 "Research a topic by formulating searches, evaluating results, "
                 "and synthesizing well-sourced findings."
             ),
-        }
+        },
     ]
 
     doc = skills.get_doc("web-research")

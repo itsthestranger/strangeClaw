@@ -126,10 +126,7 @@ def test_cleanup_fire_removes_orphaned_iptables_rules_without_live_tap(
     log = log_path.read_text(encoding="utf-8")
     assert "iptables -D INPUT -i fc123456789abc -j DROP" in log
     assert "iptables -D FORWARD -i fc123456789abc -o eth0 -j ACCEPT" in log
-    assert (
-        "iptables -t nat -D POSTROUTING -o eth0 -s 172.16.0.2/32 -j MASQUERADE"
-        in log
-    )
+    assert "iptables -t nat -D POSTROUTING -o eth0 -s 172.16.0.2/32 -j MASQUERADE" in log
     assert "iptables -D FORWARD -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT" in log
     assert "10.0.0.2" not in log
 

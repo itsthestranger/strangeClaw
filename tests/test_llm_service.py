@@ -86,9 +86,7 @@ def test_llm_service_complete_forwards_decision_rejection_reason() -> None:
     fake.action_error = "You emitted 2 tool calls. Emit exactly one structured decision per turn."
     service = LLMService(_config(), llm_client=fake)
 
-    result = service.handle(
-        {"action": "complete", "messages": [{"role": "user", "content": "hi"}]}
-    )
+    result = service.handle({"action": "complete", "messages": [{"role": "user", "content": "hi"}]})
 
     assert result["action_error"] == (
         "You emitted 2 tool calls. Emit exactly one structured decision per turn."
@@ -100,9 +98,7 @@ def test_llm_service_redacts_api_key_in_decision_rejection_reason() -> None:
     fake.action_error = 'Could not parse arguments: {"token":"sk-test-key"}'
     service = LLMService(_config(api_key="sk-test-key"), llm_client=fake)
 
-    result = service.handle(
-        {"action": "complete", "messages": [{"role": "user", "content": "hi"}]}
-    )
+    result = service.handle({"action": "complete", "messages": [{"role": "user", "content": "hi"}]})
 
     assert result["action_error"] == 'Could not parse arguments: {"token":"[REDACTED]"}'
     assert "sk-test-key" not in str(result)
@@ -228,9 +224,7 @@ def test_llm_service_tags_a_context_overflow_on_the_failure_envelope() -> None:
     fake.fail_with = LLMContextOverflowError("maximum context length is 8192 tokens")
     service = LLMService(_config(), llm_client=fake)
 
-    result = service.handle(
-        {"action": "complete", "messages": [{"role": "user", "content": "hi"}]}
-    )
+    result = service.handle({"action": "complete", "messages": [{"role": "user", "content": "hi"}]})
 
     assert result["success"] is False
     assert result["error_kind"] == CONTEXT_OVERFLOW_ERROR_KIND
@@ -242,9 +236,7 @@ def test_llm_service_tags_every_other_failure_as_a_generic_runtime_error() -> No
     fake.fail_with = LLMRuntimeError("upstream exploded")
     service = LLMService(_config(), llm_client=fake)
 
-    result = service.handle(
-        {"action": "complete", "messages": [{"role": "user", "content": "hi"}]}
-    )
+    result = service.handle({"action": "complete", "messages": [{"role": "user", "content": "hi"}]})
 
     assert result["success"] is False
     assert result["error_kind"] == RUNTIME_ERROR_KIND
@@ -269,9 +261,7 @@ def test_llm_service_overflow_error_text_is_still_redacted() -> None:
     fake.fail_with = LLMContextOverflowError(f"context window exceeded for {key}")
     service = LLMService(_config(api_key=key), llm_client=fake)
 
-    result = service.handle(
-        {"action": "complete", "messages": [{"role": "user", "content": "hi"}]}
-    )
+    result = service.handle({"action": "complete", "messages": [{"role": "user", "content": "hi"}]})
 
     assert result["error_kind"] == CONTEXT_OVERFLOW_ERROR_KIND
     assert key not in str(result)

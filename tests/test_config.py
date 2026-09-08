@@ -805,9 +805,7 @@ def test_load_config_accepts_and_strips_a_valid_timezone(tmp_path: Path) -> None
     "timezone_value",
     ["Not/AZone", "Europe/Viena", "PST", "../../etc/passwd", "/etc/localtime", ""],
 )
-def test_load_config_rejects_an_unknown_timezone(
-    tmp_path: Path, timezone_value: str
-) -> None:
+def test_load_config_rejects_an_unknown_timezone(tmp_path: Path, timezone_value: str) -> None:
     config = _base_config(api_key="plain-key")
     config["runtime"] = {"timezone": timezone_value}
     config_path = tmp_path / "config.yaml"
@@ -820,9 +818,7 @@ def test_load_config_rejects_an_unknown_timezone(
 
 
 @pytest.mark.parametrize("timezone_value", [42, True, ["Europe/Vienna"], {"name": "UTC"}])
-def test_load_config_rejects_a_non_string_timezone(
-    tmp_path: Path, timezone_value: Any
-) -> None:
+def test_load_config_rejects_a_non_string_timezone(tmp_path: Path, timezone_value: Any) -> None:
     config = _base_config(api_key="plain-key")
     config["runtime"] = {"timezone": timezone_value}
     config_path = tmp_path / "config.yaml"

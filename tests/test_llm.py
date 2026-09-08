@@ -304,9 +304,7 @@ def test_native_structured_output_list_schemas_emit_provider_safe_function_names
     assert result.action.tool == "agent_done"
     tool_defs = captured.get("tools", [])
     function_names = [
-        item.get("function", {}).get("name")
-        for item in tool_defs
-        if isinstance(item, dict)
+        item.get("function", {}).get("name") for item in tool_defs if isinstance(item, dict)
     ]
     safe_name_pattern = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
     assert all(
@@ -335,9 +333,7 @@ def test_native_control_decisions_require_control_tools_in_schema(
         captured_calls.append(kwargs)
         tool_defs = kwargs.get("tools", [])
         available_names = [
-            item.get("function", {}).get("name")
-            for item in tool_defs
-            if isinstance(item, dict)
+            item.get("function", {}).get("name") for item in tool_defs if isinstance(item, dict)
         ]
         if control_tool in available_names:
             return {
@@ -468,10 +464,7 @@ def test_native_structured_output_can_use_string_tool_choice(
                                 "type": "function",
                                 "function": {
                                     "name": "submit_tool_call",
-                                    "arguments": (
-                                        '{"tool":"shell",'
-                                        '"args":{"command":"pwd"}}'
-                                    ),
+                                    "arguments": ('{"tool":"shell","args":{"command":"pwd"}}'),
                                 },
                             }
                         ],
@@ -519,8 +512,7 @@ def test_native_probe_falls_back_from_forced_function_to_required(
                                     "function": {
                                         "name": "submit_tool_call",
                                         "arguments": (
-                                            '{"tool":"shell",'
-                                            '"args":{"command":"echo probe"}}'
+                                            '{"tool":"shell","args":{"command":"echo probe"}}'
                                         ),
                                     },
                                 }
@@ -539,10 +531,7 @@ def test_native_probe_falls_back_from_forced_function_to_required(
                                 "type": "function",
                                 "function": {
                                     "name": "submit_tool_call",
-                                    "arguments": (
-                                        '{"tool":"shell",'
-                                        '"args":{"command":"pwd"}}'
-                                    ),
+                                    "arguments": ('{"tool":"shell","args":{"command":"pwd"}}'),
                                 },
                             }
                         ],
@@ -586,8 +575,7 @@ def test_native_probe_can_fallback_to_prompt_when_native_is_unavailable(
                 {
                     "message": {
                         "content": (
-                            '{"tool":"http_request","args":{"method":"GET"},'
-                            '"reason":"Need data"}'
+                            '{"tool":"http_request","args":{"method":"GET"},"reason":"Need data"}'
                         )
                     }
                 }
@@ -635,8 +623,7 @@ def test_native_probe_falls_back_to_prompt_when_probe_returns_no_native_action(
                 {
                     "message": {
                         "content": (
-                            '{"tool":"http_request","args":{"method":"GET"},'
-                            '"reason":"Need data"}'
+                            '{"tool":"http_request","args":{"method":"GET"},"reason":"Need data"}'
                         )
                     }
                 }
@@ -673,8 +660,7 @@ def test_prompt_structured_output_parses_tool_call(monkeypatch: pytest.MonkeyPat
                 {
                     "message": {
                         "content": (
-                            '{"tool":"http_request","args":{"method":"GET"},'
-                            '"reason":"Need data"}'
+                            '{"tool":"http_request","args":{"method":"GET"},"reason":"Need data"}'
                         )
                     }
                 }
@@ -758,9 +744,7 @@ def test_prompt_structured_output_rejects_freeform_prose_with_embedded_json(
             "choices": [
                 {
                     "message": {
-                        "content": (
-                            'I will do it now.\n{"tool":"shell","args":{"command":"pwd"}}'
-                        )
+                        "content": ('I will do it now.\n{"tool":"shell","args":{"command":"pwd"}}')
                     }
                 }
             ]
@@ -870,9 +854,7 @@ def test_native_three_tool_calls_reason_names_the_count_and_the_rule(
 
     reason = _native_action_error(monkeypatch, {"content": "", "tool_calls": calls})
 
-    assert reason == (
-        "You emitted 3 tool calls. Emit exactly one structured decision per turn."
-    )
+    assert reason == ("You emitted 3 tool calls. Emit exactly one structured decision per turn.")
 
 
 def test_native_zero_tool_calls_reason_is_distinct(
@@ -880,9 +862,7 @@ def test_native_zero_tool_calls_reason_is_distinct(
 ) -> None:
     reason = _native_action_error(monkeypatch, {"content": "I will think about it."})
 
-    assert reason == (
-        "You emitted no tool calls. Emit exactly one structured decision per turn."
-    )
+    assert reason == ("You emitted no tool calls. Emit exactly one structured decision per turn.")
 
 
 def test_native_unparseable_arguments_reason_is_distinct(

@@ -90,7 +90,7 @@ class Skills:
         if len(content) <= self._max_file_chars:
             return content
         return (
-            f"{content[:self._max_file_chars]}\n\n"
+            f"{content[: self._max_file_chars]}\n\n"
             f"[... truncated, original {len(content)} chars ...]"
         )
 
@@ -133,9 +133,7 @@ def _parse_skill_markdown(path: Path) -> tuple[dict[str, Any], str]:
     lines = text.splitlines()
 
     if not lines or lines[0].strip() != "---":
-        raise SkillsError(
-            f"Skill frontmatter is required and must start with '---': {path}"
-        )
+        raise SkillsError(f"Skill frontmatter is required and must start with '---': {path}")
 
     end_index: int | None = None
     for idx in range(1, len(lines)):

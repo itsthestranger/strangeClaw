@@ -254,8 +254,7 @@ def test_main_rejects_resume_for_fire_mode(monkeypatch: pytest.MonkeyPatch) -> N
     with pytest.raises(
         ValueError,
         match=(
-            "Cannot resume Fire mode sessions — VM filesystem is ephemeral. "
-            "Start a new session."
+            "Cannot resume Fire mode sessions — VM filesystem is ephemeral. Start a new session."
         ),
     ):
         main.main(["--resume", "abc-1"])

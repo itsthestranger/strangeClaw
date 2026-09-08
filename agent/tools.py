@@ -150,9 +150,7 @@ class Tools:
         raw_tools = config.get("tools")
         if isinstance(raw_tools, dict):
             enabled: set[str] = {
-                name
-                for name in CAPABILITY_TOOL_NAMES
-                if bool(raw_tools.get(name, True))
+                name for name in CAPABILITY_TOOL_NAMES if bool(raw_tools.get(name, True))
             }
         else:
             enabled = set(CAPABILITY_TOOL_NAMES)
@@ -389,9 +387,7 @@ class Tools:
         self._shell_call_counter += 1
         return self._shell_call_counter
 
-    def _resolve_output_limit(
-        self, args: dict[str, Any]
-    ) -> tuple[int, str | None, str | None]:
+    def _resolve_output_limit(self, args: dict[str, Any]) -> tuple[int, str | None, str | None]:
         """Resolve the output budget for one call: ``(limit, clamp notice, error)``."""
         raw = args.get("max_output_chars")
         if raw is None:
@@ -448,14 +444,12 @@ class Tools:
                 return {}, f"shell.env value for {key} must be a string."
             if len(value.encode("utf-8")) > _SHELL_ENV_MAX_VALUE_BYTES:
                 return {}, (
-                    f"shell.env value for {key} exceeds "
-                    f"{_SHELL_ENV_MAX_VALUE_BYTES} bytes."
+                    f"shell.env value for {key} exceeds {_SHELL_ENV_MAX_VALUE_BYTES} bytes."
                 )
             pattern = _denylisted_pattern(key, denylist)
             if pattern is not None:
                 return {}, (
-                    f"shell.env key {key} is refused by the "
-                    f"shell.env_denylist pattern '{pattern}'."
+                    f"shell.env key {key} is refused by the shell.env_denylist pattern '{pattern}'."
                 )
             extra[key] = value
         return extra, None
@@ -468,9 +462,7 @@ class Tools:
         raw = shell_cfg.get("env_denylist")
         if not isinstance(raw, list):
             return DEFAULT_SHELL_ENV_DENYLIST
-        patterns = tuple(
-            entry.strip() for entry in raw if isinstance(entry, str) and entry.strip()
-        )
+        patterns = tuple(entry.strip() for entry in raw if isinstance(entry, str) and entry.strip())
         if len(patterns) != len(raw):
             # A malformed entry means the operator's intent is unclear; fall back
             # to the default rather than to a narrower list they did not choose.
@@ -495,9 +487,7 @@ class Tools:
         raw_names = shell_cfg.get("env_passthrough")
         if not isinstance(raw_names, list):
             return ()
-        return tuple(
-            name.strip() for name in raw_names if isinstance(name, str) and name.strip()
-        )
+        return tuple(name.strip() for name in raw_names if isinstance(name, str) and name.strip())
 
     @staticmethod
     def _shell_schema() -> dict[str, Any]:
@@ -667,9 +657,7 @@ class Tools:
                 "properties": {
                     "method": {
                         "type": "string",
-                        "description": (
-                            "HTTP method: one of GET, POST, PUT, DELETE, PATCH."
-                        ),
+                        "description": ("HTTP method: one of GET, POST, PUT, DELETE, PATCH."),
                     },
                     "url": {
                         "type": "string",
@@ -1028,8 +1016,7 @@ def _resolve_web_fetch_find(raw: Any) -> tuple[str | None, str | None]:
         return None, None
     if not isinstance(raw, str) or not 1 <= len(raw) <= _WEB_FETCH_FIND_MAX_CHARS:
         return None, (
-            "web_fetch.find must be a string of 1 to "
-            f"{_WEB_FETCH_FIND_MAX_CHARS} characters."
+            f"web_fetch.find must be a string of 1 to {_WEB_FETCH_FIND_MAX_CHARS} characters."
         )
     return raw, None
 

@@ -247,9 +247,7 @@ class PopenProcess(Protocol):
 class PopenFactory(Protocol):
     """Factory for spawning Firecracker processes."""
 
-    def __call__(
-        self, args: list[str], *, console_path: str | None = None
-    ) -> PopenProcess: ...
+    def __call__(self, args: list[str], *, console_path: str | None = None) -> PopenProcess: ...
 
 
 class ConnectedSocket(Protocol):
@@ -317,9 +315,7 @@ def _default_command_runner(args: list[str]) -> subprocess.CompletedProcess[str]
     return subprocess.run(args, capture_output=True, text=True, check=False)
 
 
-def _default_popen_factory(
-    args: list[str], *, console_path: str | None = None
-) -> PopenProcess:
+def _default_popen_factory(args: list[str], *, console_path: str | None = None) -> PopenProcess:
     # The guest serial console (console=ttyS0) is forwarded to Firecracker's
     # stdout. Capturing it to a file is the only way to see guest-side failures
     # (Python tracebacks, kernel panics, OOM) after the fact; otherwise they are
@@ -458,8 +454,8 @@ class TapDeviceManager:
     def _run_command(self, args: list[str], *, check: bool) -> str:
         result = self._command_runner(args)
         if check and result.returncode != 0:
-            detail = result.stderr.strip() or result.stdout.strip() or (
-                f"exit code {result.returncode}"
+            detail = (
+                result.stderr.strip() or result.stdout.strip() or (f"exit code {result.returncode}")
             )
             raise FirecrackerConfigError(f"Command failed: {' '.join(args)}: {detail}")
         return result.stdout
@@ -659,8 +655,8 @@ class IptablesManager:
     def _run_checked(self, args: list[str]) -> None:
         result = self._command_runner(args)
         if result.returncode != 0:
-            detail = result.stderr.strip() or result.stdout.strip() or (
-                f"exit code {result.returncode}"
+            detail = (
+                result.stderr.strip() or result.stdout.strip() or (f"exit code {result.returncode}")
             )
             raise FirecrackerConfigError(f"Command failed: {' '.join(args)}: {detail}")
 
@@ -1104,9 +1100,7 @@ class FireSandbox:
                 self._handle_broker_request_event(event)
                 continue
             if event_type == "broker_response":
-                LOGGER.warning(
-                    "Received unexpected broker_response from guest; discarding."
-                )
+                LOGGER.warning("Received unexpected broker_response from guest; discarding.")
                 continue
             return event
 
@@ -1262,8 +1256,8 @@ class FireSandbox:
             ]
         )
         if result.returncode != 0:
-            detail = result.stderr.strip() or result.stdout.strip() or (
-                f"exit code {result.returncode}"
+            detail = (
+                result.stderr.strip() or result.stdout.strip() or (f"exit code {result.returncode}")
             )
             raise FirecrackerConfigError(f"Failed to copy rootfs image: {detail}")
 
@@ -1288,9 +1282,7 @@ class FireSandbox:
             if self._process is not None and self._process.poll() is not None:
                 raise VMBootError("Firecracker process exited before API socket became available.")
             self._sleep(0.1)
-        raise VMBootError(
-            f"Timed out waiting for Firecracker API socket: {self._api_socket_path}"
-        )
+        raise VMBootError(f"Timed out waiting for Firecracker API socket: {self._api_socket_path}")
 
     def _configure_microvm(self, *, agent_config_payload: dict[str, Any]) -> None:
         if self._api_socket_path is None:
@@ -1491,9 +1483,7 @@ class FireSandbox:
         parts: list[str] = []
         stderr_text = self._read_process_stderr_best_effort()
         if self._process is not None:
-            parts.append(
-                f"firecracker stderr: {self._redact_log_text(stderr_text) or '<empty>'}"
-            )
+            parts.append(f"firecracker stderr: {self._redact_log_text(stderr_text) or '<empty>'}")
         log_tail = self._read_log_tail_best_effort()
         if self._log_path is not None:
             parts.append(f"firecracker log tail: {self._redact_log_text(log_tail) or '<empty>'}")
@@ -1590,9 +1580,7 @@ class FireSandbox:
                 raw=console_tail.encode("utf-8"),
             )
 
-    def _write_log_artifact(
-        self, *, session_outputs_dir: Path, filename: str, raw: bytes
-    ) -> None:
+    def _write_log_artifact(self, *, session_outputs_dir: Path, filename: str, raw: bytes) -> None:
         if not raw:
             return
         redacted_text = self._redact_log_text(raw.decode("utf-8", errors="replace")).strip()
@@ -1741,13 +1729,10 @@ def _validate_preboot_config(preboot: FirePrebootConfig) -> None:
         )
     if not _MAC_ADDR_PATTERN.fullmatch(preboot.guest_mac):
         raise FirecrackerConfigError(
-            "Invalid guest MAC format. Expected six hex bytes, for example "
-            "'06:00:AC:10:00:02'."
+            "Invalid guest MAC format. Expected six hex bytes, for example '06:00:AC:10:00:02'."
         )
     if preboot.guest_cid < 3 or preboot.guest_cid > 4294967294:
-        raise FirecrackerConfigError(
-            "guest_cid must be in range 3..4294967294."
-        )
+        raise FirecrackerConfigError("guest_cid must be in range 3..4294967294.")
     if not str(preboot.vsock_uds_path):
         raise FirecrackerConfigError("vsock_uds_path must be non-empty.")
     if not str(preboot.log_path):
@@ -1836,9 +1821,7 @@ def _validate_agent_config_payload(payload: Mapping[str, Any]) -> None:
             raise FirecrackerConfigError("config.runtime must be an object when provided.")
         timezone_name = runtime.get("timezone")
         if timezone_name is not None and not isinstance(timezone_name, str):
-            raise FirecrackerConfigError(
-                "config.runtime.timezone must be a string when provided."
-            )
+            raise FirecrackerConfigError("config.runtime.timezone must be a string when provided.")
 
 
 def _max_frame_bytes(config: Mapping[str, Any]) -> int:
@@ -1912,9 +1895,7 @@ def _sanitize_agent_config_for_mmds(config: Mapping[str, Any]) -> dict[str, Any]
     if isinstance(tools_raw, Mapping):
         # Security-relevant whitelist: only known tool keys cross into the guest
         # via MMDS. Capability tools default on; spawn_subagent defaults off.
-        tools = {
-            name: bool(tools_raw.get(name, True)) for name in CAPABILITY_TOOL_NAMES
-        }
+        tools = {name: bool(tools_raw.get(name, True)) for name in CAPABILITY_TOOL_NAMES}
         tools["spawn_subagent"] = bool(tools_raw.get("spawn_subagent", False))
     else:
         tools = default_tool_toggles()
@@ -1948,9 +1929,7 @@ def _sanitize_agent_config_for_mmds(config: Mapping[str, Any]) -> dict[str, Any]
                 else "https://api.search.brave.com/res/v1/web/search"
             ),
             "format": (
-                format_value
-                if isinstance(format_value, str) and format_value.strip()
-                else "brave"
+                format_value if isinstance(format_value, str) and format_value.strip() else "brave"
             ),
             "max_results": max_results,
         }

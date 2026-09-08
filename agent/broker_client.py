@@ -92,8 +92,7 @@ class BrokerClient:
                 continue
             if event.get("request_id") != request["request_id"]:
                 LOGGER.warning(
-                    "Discarding broker_response with mismatched request_id while waiting "
-                    "for %s.",
+                    "Discarding broker_response with mismatched request_id while waiting for %s.",
                     request["request_id"],
                 )
                 continue

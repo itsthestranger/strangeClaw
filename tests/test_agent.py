@@ -222,7 +222,6 @@ def test_agent_loads_config_file_when_llm_runtime_is_supplied(
     assert execution_payload["enabled_tools"] == []
 
 
-
 def test_agent_completes_multi_step_task_end_to_end(tmp_path: Path) -> None:
     output_dir = tmp_path / "output"
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -247,21 +246,24 @@ def test_agent_completes_multi_step_task_end_to_end(tmp_path: Path) -> None:
             ),
             LLMResponse(
                 text="",
-                action=ToolCall(tool="shell",
-                    args={"command": f'printf \'print("hello")\\n\' > {quoted_hello}'},
+                action=ToolCall(
+                    tool="shell",
+                    args={"command": f"printf 'print(\"hello\")\\n' > {quoted_hello}"},
                 ),
                 usage=None,
             ),
             LLMResponse(
                 text="",
-                action=ToolCall(tool="shell",
+                action=ToolCall(
+                    tool="shell",
                     args={"command": f"printf artifact > {quoted_output}"},
                 ),
                 usage=None,
             ),
             LLMResponse(
                 text="",
-                action=ToolCall(tool="agent_done",
+                action=ToolCall(
+                    tool="agent_done",
                     args={"reply": "Completed successfully."},
                 ),
                 usage=None,
@@ -446,7 +448,8 @@ def test_agent_plan_rejection_replans_in_review_mode() -> None:
             LLMResponse(text='{"steps":["updated plan"]}', action=None, usage=None),
             LLMResponse(
                 text="",
-                action=ToolCall(tool="agent_done",
+                action=ToolCall(
+                    tool="agent_done",
                     args={"reply": "Done after replan."},
                 ),
                 usage=None,
@@ -564,9 +567,7 @@ def test_build_execution_prompt_drops_oldest_history_when_over_budget() -> None:
     assert "agent_clarify" in tool_names
     assert "agent_replan" in tool_names
     assert "agent_read_skill_file" in tool_names
-    assert all(
-        isinstance(name, str) and safe_name_pattern.fullmatch(name) for name in tool_names
-    )
+    assert all(isinstance(name, str) and safe_name_pattern.fullmatch(name) for name in tool_names)
     assert payload["activated_skills"] == {}
     assert payload["output_instruction"] == "Place any files for the user in /output/."
 
@@ -680,8 +681,7 @@ def test_llm_runtime_error_becomes_decision_error_and_execution_recovers() -> No
     error_events = [
         event
         for event in events
-        if event.get("type") == "action"
-        and event.get("tool") == "agent_decision_error"
+        if event.get("type") == "action" and event.get("tool") == "agent_decision_error"
     ]
     assert error_events
     assert error_events[0]["args"] == {"category": "llm_runtime_error"}
@@ -738,8 +738,7 @@ def test_planning_llm_runtime_error_becomes_observation_and_recovers() -> None:
     error_events = [
         event
         for event in events
-        if event.get("type") == "action"
-        and event.get("tool") == "agent_decision_error"
+        if event.get("type") == "action" and event.get("tool") == "agent_decision_error"
     ]
     assert error_events
     assert error_events[0]["args"] == {"category": "llm_runtime_error"}
@@ -748,8 +747,7 @@ def test_planning_llm_runtime_error_becomes_observation_and_recovers() -> None:
     assert events[-1]["reply"] == "recovered"
     assert llm.calls == 3
     assert any(
-        item.get("tool") == "agent_decision_error"
-        for item in events[-1]["state"]["history"]
+        item.get("tool") == "agent_decision_error" for item in events[-1]["state"]["history"]
     )
 
 
@@ -837,7 +835,8 @@ def test_recent_history_triggers_summary_and_done_state_persists_it() -> None:
             LLMResponse(text="summarized previous observations", action=None, usage=None),
             LLMResponse(
                 text="",
-                action=ToolCall(tool="agent_done",
+                action=ToolCall(
+                    tool="agent_done",
                     args={"reply": "done with summary"},
                 ),
                 usage=None,
@@ -1072,8 +1071,7 @@ def test_agent_stage3_read_skill_file_control_action() -> None:
     read_events = [
         event
         for event in events
-        if event.get("type") == "action"
-        and event.get("tool") == "agent_read_skill_file"
+        if event.get("type") == "action" and event.get("tool") == "agent_read_skill_file"
     ]
     assert read_events
     assert read_events[0]["result"]["exit_code"] == 1
@@ -1127,8 +1125,7 @@ def test_agent_stage3_read_skill_file_allows_activated_skill(tmp_path: Path) -> 
     read_events = [
         event
         for event in events
-        if event.get("type") == "action"
-        and event.get("tool") == "agent_read_skill_file"
+        if event.get("type") == "action" and event.get("tool") == "agent_read_skill_file"
     ]
     assert read_events
     assert read_events[0]["result"]["exit_code"] == 0
@@ -1201,17 +1198,14 @@ def test_agent_native_read_skill_file_success_path(
                 "choices": [
                     {
                         "message": {
-                            "content": '{"goal":"g","steps":["read"],'
-                            '"referenced_skills":["demo"]}'
+                            "content": '{"goal":"g","steps":["read"],"referenced_skills":["demo"]}'
                         }
                     }
                 ]
             }
         tool_defs = kwargs.get("tools", [])
         tool_names = {
-            item.get("function", {}).get("name")
-            for item in tool_defs
-            if isinstance(item, dict)
+            item.get("function", {}).get("name") for item in tool_defs if isinstance(item, dict)
         }
         if "agent_done" not in tool_names or "agent_read_skill_file" not in tool_names:
             return {"choices": [{"message": {"content": "", "tool_calls": []}}]}
@@ -1227,8 +1221,7 @@ def test_agent_native_read_skill_file_success_path(
                                     "function": {
                                         "name": "agent_read_skill_file",
                                         "arguments": (
-                                            '{"skill":"demo",'
-                                            '"path":"references/notes.md"}'
+                                            '{"skill":"demo","path":"references/notes.md"}'
                                         ),
                                     },
                                 }
@@ -1285,8 +1278,7 @@ def test_agent_native_read_skill_file_success_path(
     read_actions = [
         event
         for event in events
-        if event.get("type") == "action"
-        and event.get("tool") == "agent_read_skill_file"
+        if event.get("type") == "action" and event.get("tool") == "agent_read_skill_file"
     ]
     assert read_actions
     assert read_actions[0]["result"]["exit_code"] == 0
@@ -1392,8 +1384,7 @@ def test_agent_native_read_skill_file_failure_paths(
     read_actions = [
         event
         for event in events
-        if event.get("type") == "action"
-        and event.get("tool") == "agent_read_skill_file"
+        if event.get("type") == "action" and event.get("tool") == "agent_read_skill_file"
     ]
     assert read_actions
     assert read_actions[0]["result"]["exit_code"] == 1
@@ -1437,11 +1428,7 @@ def test_agent_prompt_read_skill_file_success_path(
                 }
             return {
                 "choices": [
-                    {
-                        "message": {
-                            "content": '{"tool":"agent_done","args":{"reply":"done"}}'
-                        }
-                    }
+                    {"message": {"content": '{"tool":"agent_done","args":{"reply":"done"}}'}}
                 ]
             }
 
@@ -1482,8 +1469,7 @@ def test_agent_prompt_read_skill_file_success_path(
     read_actions = [
         event
         for event in events
-        if event.get("type") == "action"
-        and event.get("tool") == "agent_read_skill_file"
+        if event.get("type") == "action" and event.get("tool") == "agent_read_skill_file"
     ]
     assert read_actions
     assert read_actions[0]["result"]["exit_code"] == 0
@@ -1535,11 +1521,7 @@ def test_agent_prompt_read_skill_file_failure_paths(
                 return {"choices": [{"message": {"content": control_payload}}]}
             return {
                 "choices": [
-                    {
-                        "message": {
-                            "content": '{"tool":"agent_done","args":{"reply":"done"}}'
-                        }
-                    }
+                    {"message": {"content": '{"tool":"agent_done","args":{"reply":"done"}}'}}
                 ]
             }
         return {"choices": [{"message": {"content": plan_payload}}]}
@@ -1571,8 +1553,7 @@ def test_agent_prompt_read_skill_file_failure_paths(
     read_actions = [
         event
         for event in events
-        if event.get("type") == "action"
-        and event.get("tool") == "agent_read_skill_file"
+        if event.get("type") == "action" and event.get("tool") == "agent_read_skill_file"
     ]
     assert read_actions
     assert read_actions[0]["result"]["exit_code"] == 1
@@ -1603,20 +1584,12 @@ def test_agent_prompt_recovers_after_decision_error(monkeypatch: pytest.MonkeyPa
                 return {"choices": [{"message": {"content": "I will proceed now."}}]}
             return {
                 "choices": [
-                    {
-                        "message": {
-                            "content": '{"tool":"agent_done","args":{"reply":"recovered"}}'
-                        }
-                    }
+                    {"message": {"content": '{"tool":"agent_done","args":{"reply":"recovered"}}'}}
                 ]
             }
         return {
             "choices": [
-                {
-                    "message": {
-                        "content": '{"goal":"g","steps":["attempt"],"referenced_skills":[]}'
-                    }
-                }
+                {"message": {"content": '{"goal":"g","steps":["attempt"],"referenced_skills":[]}'}}
             ]
         }
 
@@ -1647,8 +1620,7 @@ def test_agent_prompt_recovers_after_decision_error(monkeypatch: pytest.MonkeyPa
     error_actions = [
         event
         for event in events
-        if event.get("type") == "action"
-        and event.get("tool") == "agent_decision_error"
+        if event.get("type") == "action" and event.get("tool") == "agent_decision_error"
     ]
     assert error_actions
     assert error_actions[0]["result"]["exit_code"] == 1
@@ -1915,9 +1887,7 @@ def test_decision_error_observation_names_the_concrete_violation(
     agent = Agent(
         transport=agent_transport,
         skills_dir=str(_skills_root()),
-        llm_runtime=LLMClient.from_config(
-            {**_agent_config()["llm"], "native_probe": False}
-        ),
+        llm_runtime=LLMClient.from_config({**_agent_config()["llm"], "native_probe": False}),
         max_iterations=5,
     )
 
@@ -1941,16 +1911,13 @@ def test_decision_error_observation_names_the_concrete_violation(
 
     # The rejection is still a rejection: no shell action ran from the bad turn.
     assert not [
-        event
-        for event in events
-        if event.get("type") == "action" and event.get("tool") == "shell"
+        event for event in events if event.get("type") == "action" and event.get("tool") == "shell"
     ]
 
     # The concrete reason reaches the next turn's prompt, which is the point.
     assert len(execution_payloads) == 2
     assert any(
-        isinstance(item, dict)
-        and expected_reason in str(item.get("result", {}).get("stderr", ""))
+        isinstance(item, dict) and expected_reason in str(item.get("result", {}).get("stderr", ""))
         for item in execution_payloads[1]["recent_history"]
     )
 
@@ -2067,8 +2034,7 @@ def test_fire_mode_decision_error_observation_names_the_concrete_violation(
     # The concrete reason reaches the next turn's prompt, which is the point.
     assert len(execution_payloads) == 2
     assert any(
-        isinstance(item, dict)
-        and expected_reason in str(item.get("result", {}).get("stderr", ""))
+        isinstance(item, dict) and expected_reason in str(item.get("result", {}).get("stderr", ""))
         for item in execution_payloads[1]["recent_history"]
     )
 
@@ -2110,9 +2076,7 @@ def test_decision_error_falls_back_to_generic_message_without_a_reason() -> None
         if event.get("type") == "action" and event.get("tool") == "agent_decision_error"
     ]
     assert len(error_actions) == 1
-    assert agent_module.DECISION_REJECTION_FALLBACK in str(
-        error_actions[0]["result"]["stderr"]
-    )
+    assert agent_module.DECISION_REJECTION_FALLBACK in str(error_actions[0]["result"]["stderr"])
     assert events[-1]["success"] is True
 
 
@@ -2197,9 +2161,7 @@ def test_planning_prompt_carries_now_block(frozen_clock: None) -> None:
     agent = _prompt_agent({"runtime": {"timezone": "Europe/Vienna"}})
 
     messages = agent.build_planning_prompt(goal="g")
-    now_lines = [
-        line for line in messages[1]["content"].splitlines() if line.startswith("Now: ")
-    ]
+    now_lines = [line for line in messages[1]["content"].splitlines() if line.startswith("Now: ")]
 
     assert len(now_lines) == 1
     assert json.loads(now_lines[0].removeprefix("Now: ")) == {
@@ -2214,9 +2176,9 @@ def test_prompts_default_to_utc_without_runtime_config(frozen_clock: None) -> No
     agent = _prompt_agent({"llm": {"model": "m", "api_key": "k"}})
 
     payload = json.loads(
-        agent.build_execution_prompt(
-            goal="g", plan={"steps": []}, history=[], activated_skills={}
-        )[1]["content"]
+        agent.build_execution_prompt(goal="g", plan={"steps": []}, history=[], activated_skills={})[
+            1
+        ]["content"]
     )
 
     assert payload["now"] == {

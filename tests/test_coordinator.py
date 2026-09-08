@@ -284,10 +284,7 @@ def test_coordinator_follow_up_uses_redacted_in_memory_state(
     rendered_follow_up = json.dumps(second_task["state"], ensure_ascii=True, sort_keys=True)
     assert secret not in rendered_follow_up
     assert second_task["state"]["llm"]["api_key"] == "[REDACTED]"
-    assert (
-        second_task["state"]["history"][0]["headers"]["Authorization"]
-        == "[REDACTED]"
-    )
+    assert second_task["state"]["history"][0]["headers"]["Authorization"] == "[REDACTED]"
     assert "plan" not in second_task["state"]
     coordinator.stop_all()
 
@@ -373,16 +370,14 @@ def test_coordinator_starts_fresh_sandbox_after_stop_session(
     )
 
     assert (
-        coordinator.start_task(session_id="sess-1", text="first", sink=lambda _: None)
-        == "started"
+        coordinator.start_task(session_id="sess-1", text="first", sink=lambda _: None) == "started"
     )
     assert _wait_until(lambda: first.send_task_calls == 1)
     coordinator.stop_session(session_id="sess-1")
     assert first.stop_calls == 1
 
     assert (
-        coordinator.start_task(session_id="sess-1", text="second", sink=lambda _: None)
-        == "started"
+        coordinator.start_task(session_id="sess-1", text="second", sink=lambda _: None) == "started"
     )
     assert _wait_until(lambda: second.send_task_calls == 1)
     assert second.start_calls == 1
@@ -423,8 +418,7 @@ def test_coordinator_restarts_sandbox_when_not_running_between_tasks(
     )
 
     assert (
-        coordinator.start_task(session_id="sess-1", text="first", sink=lambda _: None)
-        == "started"
+        coordinator.start_task(session_id="sess-1", text="first", sink=lambda _: None) == "started"
     )
     assert _wait_until(lambda: first.send_task_calls == 1)
     first._running = False
@@ -478,8 +472,7 @@ def test_coordinator_replacing_dead_sandbox_does_not_stop_old_instance(
     )
 
     assert (
-        coordinator.start_task(session_id="sess-1", text="first", sink=lambda _: None)
-        == "started"
+        coordinator.start_task(session_id="sess-1", text="first", sink=lambda _: None) == "started"
     )
     assert _wait_until(
         lambda: coordinator._sessions["sess-1"].worker is None  # type: ignore[attr-defined]
@@ -488,8 +481,7 @@ def test_coordinator_replacing_dead_sandbox_does_not_stop_old_instance(
     # Simulate dead VM between tasks; coordinator should replace it.
     first._running = False  # noqa: SLF001
     assert (
-        coordinator.start_task(session_id="sess-1", text="second", sink=lambda _: None)
-        == "started"
+        coordinator.start_task(session_id="sess-1", text="second", sink=lambda _: None) == "started"
     )
     assert _wait_until(lambda: second.send_task_calls == 1)
     first_stop_calls_after_replacement = first.stop_calls
@@ -541,8 +533,7 @@ def test_coordinator_can_start_new_sandbox_before_old_stop_finishes(
     )
 
     assert (
-        coordinator.start_task(session_id="sess-1", text="first", sink=lambda _: None)
-        == "started"
+        coordinator.start_task(session_id="sess-1", text="first", sink=lambda _: None) == "started"
     )
     assert _wait_until(
         lambda: coordinator._sessions["sess-1"].worker is None  # type: ignore[attr-defined]
@@ -604,8 +595,7 @@ def test_coordinator_reaps_idle_session_sandbox_after_timeout(
     )
 
     assert (
-        coordinator.start_task(session_id="sess-1", text="task", sink=lambda _: None)
-        == "started"
+        coordinator.start_task(session_id="sess-1", text="task", sink=lambda _: None) == "started"
     )
     assert _wait_until(lambda: sandbox.send_task_calls == 1)
     assert _wait_until(
@@ -638,8 +628,7 @@ def test_coordinator_reaper_ignores_non_running_session_sandbox(
     )
 
     assert (
-        coordinator.start_task(session_id="sess-1", text="task", sink=lambda _: None)
-        == "started"
+        coordinator.start_task(session_id="sess-1", text="task", sink=lambda _: None) == "started"
     )
     assert _wait_until(lambda: sandbox.send_task_calls == 1)
     assert _wait_until(
@@ -673,8 +662,7 @@ def test_coordinator_timeout_zero_disables_idle_reaper(
     )
 
     assert (
-        coordinator.start_task(session_id="sess-1", text="task", sink=lambda _: None)
-        == "started"
+        coordinator.start_task(session_id="sess-1", text="task", sink=lambda _: None) == "started"
     )
     assert _wait_until(lambda: sandbox.send_task_calls == 1)
     assert _wait_until(
@@ -730,8 +718,7 @@ def test_coordinator_reaper_preserves_latest_state_across_vm_restart(
     )
 
     assert (
-        coordinator.start_task(session_id="sess-1", text="first", sink=lambda _: None)
-        == "started"
+        coordinator.start_task(session_id="sess-1", text="first", sink=lambda _: None) == "started"
     )
     assert _wait_until(lambda: first.send_task_calls == 1)
     assert _wait_until(
@@ -766,8 +753,7 @@ def test_coordinator_reaper_does_not_stop_sandbox_with_active_worker() -> None:
     )
 
     assert (
-        coordinator.start_task(session_id="sess-1", text="task", sink=lambda _: None)
-        == "started"
+        coordinator.start_task(session_id="sess-1", text="task", sink=lambda _: None) == "started"
     )
     with coordinator._lock:  # type: ignore[attr-defined]
         coordinator._sessions["sess-1"].last_task_completed_at = time.monotonic() - 5.0  # type: ignore[attr-defined]
@@ -831,8 +817,7 @@ def test_coordinator_capacity_counts_idle_fire_sandboxes(
     )
 
     assert (
-        coordinator.start_task(session_id="fire-1", text="first", sink=lambda _: None)
-        == "started"
+        coordinator.start_task(session_id="fire-1", text="first", sink=lambda _: None) == "started"
     )
     assert _wait_until(
         lambda: coordinator._sessions["fire-1"].worker is None  # type: ignore[attr-defined]
@@ -871,8 +856,7 @@ def test_coordinator_capacity_allows_existing_fire_session_continuation(
     )
 
     assert (
-        coordinator.start_task(session_id="fire-1", text="first", sink=lambda _: None)
-        == "started"
+        coordinator.start_task(session_id="fire-1", text="first", sink=lambda _: None) == "started"
     )
     assert _wait_until(
         lambda: coordinator._sessions["fire-1"].worker is None  # type: ignore[attr-defined]
@@ -932,8 +916,7 @@ def test_coordinator_capacity_keeps_yolo_worker_based_semantics(
     )
 
     assert (
-        coordinator.start_task(session_id="yolo-1", text="first", sink=lambda _: None)
-        == "started"
+        coordinator.start_task(session_id="yolo-1", text="first", sink=lambda _: None) == "started"
     )
     assert _wait_until(
         lambda: coordinator._sessions["yolo-1"].worker is None  # type: ignore[attr-defined]
@@ -941,8 +924,7 @@ def test_coordinator_capacity_keeps_yolo_worker_based_semantics(
     assert first.is_running() is True
 
     assert (
-        coordinator.start_task(session_id="yolo-2", text="second", sink=lambda _: None)
-        == "started"
+        coordinator.start_task(session_id="yolo-2", text="second", sink=lambda _: None) == "started"
     )
     assert _wait_until(lambda: second.send_task_calls == 1)
     coordinator.stop_all()

@@ -133,9 +133,7 @@ def _validate_required_fields(config: dict[str, Any], source_path: Path) -> None
 
     if missing:
         missing_text = ", ".join(missing)
-        raise ConfigError(
-            f"Missing required config fields in {source_path}: {missing_text}"
-        )
+        raise ConfigError(f"Missing required config fields in {source_path}: {missing_text}")
 
 
 def _validate_optional_fields(config: dict[str, Any]) -> None:
@@ -198,9 +196,7 @@ def _validate_coordinator_optional_fields(config: dict[str, Any]) -> None:
             "Config field coordinator.max_active_sessions must be an integer."
         ) from exc
     if max_active_sessions <= 0:
-        raise ConfigError(
-            "Config field coordinator.max_active_sessions must be greater than zero."
-        )
+        raise ConfigError("Config field coordinator.max_active_sessions must be greater than zero.")
     coordinator_section["max_active_sessions"] = max_active_sessions
 
 
@@ -235,9 +231,7 @@ def _validate_subagents_optional_fields(config: dict[str, Any]) -> None:
         "max_result_chars",
         "max_files_bytes",
     ):
-        normalized[key] = _require_positive_int(
-            section.get(key, defaults[key]), f"subagents.{key}"
-        )
+        normalized[key] = _require_positive_int(section.get(key, defaults[key]), f"subagents.{key}")
 
     journal_events_raw = section.get("journal_events", defaults["journal_events"])
     if not isinstance(journal_events_raw, str):
@@ -324,8 +318,7 @@ def _normalize_shell_env_passthrough(shell_section: dict[str, Any]) -> None:
     for entry in raw_names:
         if not isinstance(entry, str) or not ENV_VAR_NAME_PATTERN.match(entry.strip()):
             raise ConfigError(
-                "Config field shell.env_passthrough entries must be environment "
-                "variable names."
+                "Config field shell.env_passthrough entries must be environment variable names."
             )
         name = entry.strip()
         if name not in normalized:
@@ -465,9 +458,7 @@ def _validate_web_fetch_optional_fields(config: dict[str, Any]) -> None:
     except (TypeError, ValueError) as exc:
         raise ConfigError("Config field web_fetch.max_response_bytes must be an integer.") from exc
     if max_response_bytes <= 0:
-        raise ConfigError(
-            "Config field web_fetch.max_response_bytes must be greater than zero."
-        )
+        raise ConfigError("Config field web_fetch.max_response_bytes must be greater than zero.")
     web_fetch["max_response_bytes"] = max_response_bytes
 
     max_output_chars_raw = web_fetch.get("max_output_chars", 20000)
@@ -524,9 +515,7 @@ def _validate_host_services_optional_fields(config: dict[str, Any]) -> None:
     if isinstance(llm_timeout_raw, bool):
         raise ConfigError("Config field host_services.llm_timeout_seconds must be an integer.")
     if not isinstance(llm_timeout_raw, int):
-        raise ConfigError(
-            "Config field host_services.llm_timeout_seconds must be an integer."
-        )
+        raise ConfigError("Config field host_services.llm_timeout_seconds must be an integer.")
     llm_timeout_seconds = llm_timeout_raw
     if llm_timeout_seconds <= 0:
         raise ConfigError(
@@ -536,13 +525,9 @@ def _validate_host_services_optional_fields(config: dict[str, Any]) -> None:
 
     llm_max_request_bytes_raw = host_services.get("llm_max_request_bytes", 2 * 1024 * 1024)
     if isinstance(llm_max_request_bytes_raw, bool):
-        raise ConfigError(
-            "Config field host_services.llm_max_request_bytes must be an integer."
-        )
+        raise ConfigError("Config field host_services.llm_max_request_bytes must be an integer.")
     if not isinstance(llm_max_request_bytes_raw, int):
-        raise ConfigError(
-            "Config field host_services.llm_max_request_bytes must be an integer."
-        )
+        raise ConfigError("Config field host_services.llm_max_request_bytes must be an integer.")
     llm_max_request_bytes = llm_max_request_bytes_raw
     if llm_max_request_bytes <= 0:
         raise ConfigError(
@@ -559,9 +544,7 @@ def _validate_host_services_optional_fields(config: dict[str, Any]) -> None:
         raise ConfigError("Config field host_services.max_frame_bytes must be an integer.")
     max_frame_bytes = max_frame_bytes_raw
     if max_frame_bytes <= 0:
-        raise ConfigError(
-            "Config field host_services.max_frame_bytes must be greater than zero."
-        )
+        raise ConfigError("Config field host_services.max_frame_bytes must be greater than zero.")
     if max_frame_bytes <= llm_max_request_bytes:
         # Only reachable when the operator set both keys in conflict: the
         # derived default always clears the request cap. The frame cap bounds
@@ -609,9 +592,7 @@ def _validate_firecracker_optional_fields(config: dict[str, Any]) -> None:
 
     lifecycle_status_messages = firecracker_section.get("lifecycle_status_messages", True)
     if not isinstance(lifecycle_status_messages, bool):
-        raise ConfigError(
-            "Config field firecracker.lifecycle_status_messages must be a boolean."
-        )
+        raise ConfigError("Config field firecracker.lifecycle_status_messages must be a boolean.")
     firecracker_section["lifecycle_status_messages"] = lifecycle_status_messages
 
     timeout_raw = firecracker_section.get("session_idle_timeout_seconds", 1800)
@@ -679,8 +660,7 @@ def _validate_runtime_optional_fields(config: dict[str, Any]) -> None:
     timezone_name = raw_timezone.strip()
     if not is_valid_timezone(timezone_name):
         raise ConfigError(
-            f"Config field runtime.timezone is not a known IANA time zone name: "
-            f"{timezone_name!r}."
+            f"Config field runtime.timezone is not a known IANA time zone name: {timezone_name!r}."
         )
     runtime_section["timezone"] = timezone_name
 

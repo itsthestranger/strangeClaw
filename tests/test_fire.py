@@ -952,12 +952,10 @@ def test_fire_sandbox_reuses_started_vm_for_sequential_tasks(tmp_path: Path) -> 
             "files": [],
         },
     ]
-    stream_chunk = (
-        b"OK 100\n" + "".join(encode_event(event) for event in event_stream).encode("utf-8")
+    stream_chunk = b"OK 100\n" + "".join(encode_event(event) for event in event_stream).encode(
+        "utf-8"
     )
-    socket_factory = _FakeSocketFactory(
-        sockets=[_FakeConnectedSocket(recv_chunks=[stream_chunk])]
-    )
+    socket_factory = _FakeSocketFactory(sockets=[_FakeConnectedSocket(recv_chunks=[stream_chunk])])
     sandbox = FireSandbox(
         firecracker_config=config,
         agent_config=_agent_config(
@@ -1211,12 +1209,10 @@ def test_fire_sandbox_autonomous_event_stream_replan_read_and_done(tmp_path: Pat
             ],
         },
     ]
-    stream_chunk = (
-        b"OK 100\n" + "".join(encode_event(event) for event in event_stream).encode("utf-8")
+    stream_chunk = b"OK 100\n" + "".join(encode_event(event) for event in event_stream).encode(
+        "utf-8"
     )
-    socket_factory = _FakeSocketFactory(
-        sockets=[_FakeConnectedSocket(recv_chunks=[stream_chunk])]
-    )
+    socket_factory = _FakeSocketFactory(sockets=[_FakeConnectedSocket(recv_chunks=[stream_chunk])])
 
     sandbox = FireSandbox(
         firecracker_config=config,
@@ -1279,8 +1275,7 @@ def test_fire_sandbox_autonomous_event_stream_replan_read_and_done(tmp_path: Pat
         read_actions = [
             event
             for event in events
-            if event.get("type") == "action"
-            and event.get("tool") == "agent_read_skill_file"
+            if event.get("type") == "action" and event.get("tool") == "agent_read_skill_file"
         ]
         assert read_actions
         assert read_actions[0]["result"]["exit_code"] == 0
@@ -1352,12 +1347,10 @@ def test_fire_sandbox_handles_broker_requests_without_adapter_visibility(
             "files": [],
         },
     ]
-    stream_chunk = (
-        b"OK 100\n" + "".join(encode_event(event) for event in event_stream).encode("utf-8")
+    stream_chunk = b"OK 100\n" + "".join(encode_event(event) for event in event_stream).encode(
+        "utf-8"
     )
-    socket_factory = _FakeSocketFactory(
-        sockets=[_FakeConnectedSocket(recv_chunks=[stream_chunk])]
-    )
+    socket_factory = _FakeSocketFactory(sockets=[_FakeConnectedSocket(recv_chunks=[stream_chunk])])
     sandbox = FireSandbox(
         firecracker_config=config,
         agent_config=_agent_config(
@@ -2922,9 +2915,7 @@ def test_llm_config_fallback_template_derives_its_own_frame_cap() -> None:
     host_services = template["host_services"]
 
     assert host_services["llm_max_request_bytes"] == DEFAULT_LLM_MAX_REQUEST_BYTES
-    assert host_services["max_frame_bytes"] == derive_max_frame_bytes(
-        DEFAULT_LLM_MAX_REQUEST_BYTES
-    )
+    assert host_services["max_frame_bytes"] == derive_max_frame_bytes(DEFAULT_LLM_MAX_REQUEST_BYTES)
     # The invariant config.py enforces must hold here too.
     assert host_services["max_frame_bytes"] > host_services["llm_max_request_bytes"]
 

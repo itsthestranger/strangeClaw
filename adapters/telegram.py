@@ -124,10 +124,7 @@ class TelegramAdapter:
                     await self._send_text(chat_id, text, parse_mode=MARKDOWN_V2_PARSE_MODE)
                 return
             if role == "clarification":
-                text = (
-                    "*Clarification Needed*\n"
-                    f"{self._escape_markdown_v2(self._to_text(content))}"
-                )
+                text = f"*Clarification Needed*\n{self._escape_markdown_v2(self._to_text(content))}"
                 await self._send_text(chat_id, text, parse_mode=MARKDOWN_V2_PARSE_MODE)
                 return
             if role == "status":
@@ -462,14 +459,9 @@ class TelegramAdapter:
             if isinstance(steps, list):
                 for index, step in enumerate(steps, start=1):
                     if isinstance(step, str):
-                        lines.append(
-                            f"{index}\\. {TelegramAdapter._escape_markdown_v2(step)}"
-                        )
+                        lines.append(f"{index}\\. {TelegramAdapter._escape_markdown_v2(step)}")
             return "\n".join(lines)
-        return (
-            "*Plan*\n"
-            f"{TelegramAdapter._escape_markdown_v2(TelegramAdapter._to_text(content))}"
-        )
+        return f"*Plan*\n{TelegramAdapter._escape_markdown_v2(TelegramAdapter._to_text(content))}"
 
     @staticmethod
     def _format_action(event: dict[str, Any]) -> str:

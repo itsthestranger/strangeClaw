@@ -469,9 +469,7 @@ class RequestBroker:
             if canonical is not None:
                 return PolicyResult(
                     allowed=False,
-                    reason=(
-                        f"header '{canonical}' is protected for integration '{integration}'"
-                    ),
+                    reason=(f"header '{canonical}' is protected for integration '{integration}'"),
                 )
 
         return PolicyResult(allowed=True, reason=None)

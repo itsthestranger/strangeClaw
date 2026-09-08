@@ -112,9 +112,7 @@ class SubagentRunner:
 
     def _build_child_config(self, request: dict[str, Any], max_iterations: int) -> dict[str, Any]:
         allowed = {
-            tool
-            for tool in request.get("allowed_tools", [])
-            if tool in self._parent_enabled_tools
+            tool for tool in request.get("allowed_tools", []) if tool in self._parent_enabled_tools
         }
         child_tools = {name: (name in allowed) for name in CAPABILITY_TOOL_NAMES}
         child_tools["spawn_subagent"] = False

@@ -151,9 +151,7 @@ def test_guest_validator_accepts_a_payload_with_no_runtime_key() -> None:
     ],
 )
 def test_guest_falls_back_to_utc_without_raising(guest_config: dict[str, Any]) -> None:
-    block = agent_module.build_now_block(
-        agent_module._read_runtime_timezone(guest_config)
-    )
+    block = agent_module.build_now_block(agent_module._read_runtime_timezone(guest_config))
 
     assert block["timezone"] == "UTC"
     assert block["iso"].endswith("+00:00")

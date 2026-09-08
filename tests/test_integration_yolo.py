@@ -195,7 +195,8 @@ def test_yolo_integration_clarification_round_trip() -> None:
             LLMResponse(text='{"steps":["clarify"]}', action=None, usage=None),
             LLMResponse(
                 text="",
-                action=ToolCall(tool="agent_clarify",
+                action=ToolCall(
+                    tool="agent_clarify",
                     args={"question": "Which environment?"},
                 ),
                 usage=None,
@@ -325,9 +326,7 @@ def test_yolo_integration_resume_from_saved_state_skips_replanning() -> None:
     tool_names = [entry.get("name") for entry in action_schema if isinstance(entry, dict)]
     assert all(isinstance(name, str) and "." not in name for name in tool_names)
     expected_names = set(Tools({}).list_enabled())
-    expected_names.update(
-        {"agent_done", "agent_clarify", "agent_replan", "agent_read_skill_file"}
-    )
+    expected_names.update({"agent_done", "agent_clarify", "agent_replan", "agent_read_skill_file"})
     assert set(tool_names) == expected_names
 
 
@@ -383,6 +382,7 @@ def test_yolo_integration_autonomous_replan_read_and_done(
         ]
     )
     captured_llm_config: dict[str, Any] = {}
+
     def fake_from_config(config: dict[str, Any]) -> ScriptedLLM:
         captured_llm_config.update(config)
         return llm
@@ -439,7 +439,7 @@ def test_yolo_integration_missing_notion_credentials_denial_no_retry(
                         "method": "POST",
                         "url": "https://api.notion.com/v1/pages",
                         "headers": {},
-                        "body": "{\"parent\":{\"data_source_id\":\"abc\"}}",
+                        "body": '{"parent":{"data_source_id":"abc"}}',
                     },
                 ),
                 usage=None,
@@ -466,9 +466,7 @@ def test_yolo_integration_missing_notion_credentials_denial_no_retry(
         sandbox.stop()
 
     http_actions = [
-        event
-        for event in events
-        if event["type"] == "action" and event["tool"] == "http_request"
+        event for event in events if event["type"] == "action" and event["tool"] == "http_request"
     ]
     assert len(http_actions) == 1
     denial_payload = _unwrap_data(http_actions[0]["result"]["stdout"])
@@ -612,9 +610,7 @@ def test_yolo_integration_http_request_public_get_no_auth_header(
     outbound_headers = responses.calls[0].request.headers
     assert "Authorization" not in outbound_headers
     payload = _unwrap_data(
-        next(event for event in events if event.get("tool") == "http_request")["result"][
-            "stdout"
-        ]
+        next(event for event in events if event.get("tool") == "http_request")["result"]["stdout"]
     )
     assert payload["success"] is True
     assert payload["body"] == "public body"
@@ -667,9 +663,7 @@ def test_yolo_integration_web_fetch_returns_raw_html_body(
         sandbox.stop()
 
     payload = _unwrap_data(
-        next(event for event in events if event.get("tool") == "web_fetch")["result"][
-            "stdout"
-        ]
+        next(event for event in events if event.get("tool") == "web_fetch")["result"]["stdout"]
     )
     assert payload["success"] is True
     assert payload["status_code"] == 200
@@ -716,9 +710,7 @@ def test_yolo_integration_web_fetch_rfc1918_denial(
         sandbox.stop()
 
     payload = _unwrap_data(
-        next(event for event in events if event.get("tool") == "web_fetch")["result"][
-            "stdout"
-        ]
+        next(event for event in events if event.get("tool") == "web_fetch")["result"]["stdout"]
     )
     assert payload["success"] is False
     assert payload["error"] == "policy_denied"
@@ -761,9 +753,7 @@ def test_yolo_integration_web_search_missing_integration_denial(
         sandbox.stop()
 
     payload = _unwrap_data(
-        next(event for event in events if event.get("tool") == "web_search")["result"][
-            "stdout"
-        ]
+        next(event for event in events if event.get("tool") == "web_search")["result"]["stdout"]
     )
     assert payload["success"] is False
     assert payload["error"] == "policy_denied"
@@ -857,9 +847,7 @@ def test_yolo_integration_broker_redaction_propagates_to_events_and_persistence(
         sandbox.stop()
 
     action_events = [
-        event
-        for event in events
-        if event["type"] == "action" and event["tool"] == "http_request"
+        event for event in events if event["type"] == "action" and event["tool"] == "http_request"
     ]
     assert len(action_events) == 1
     action_event = action_events[0]

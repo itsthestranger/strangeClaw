@@ -122,7 +122,9 @@ def test_broker_denies_metadata_host_before_dns(monkeypatch: pytest.MonkeyPatch)
     monkeypatch.setattr(socket, "getaddrinfo", _resolver)
     broker = RequestBroker(credentials=_credentials(), config=_broker_config())
 
-    result = broker.handle({"action": "web_fetch", "url": "http://169.254.169.254/latest/meta-data"})
+    result = broker.handle(
+        {"action": "web_fetch", "url": "http://169.254.169.254/latest/meta-data"}
+    )
 
     assert result["success"] is False
     assert result["error"] == "policy_denied"

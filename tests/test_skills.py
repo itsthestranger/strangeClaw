@@ -21,14 +21,7 @@ def _write_skill(
 ) -> Path:
     skill_dir = root / dir_name
     skill_dir.mkdir(parents=True, exist_ok=True)
-    skill_md = (
-        "---\n"
-        f"name: {name}\n"
-        f"description: {description}\n"
-        "version: 1.0.0\n"
-        "---\n"
-        f"{body}\n"
-    )
+    skill_md = f"---\nname: {name}\ndescription: {description}\nversion: 1.0.0\n---\n{body}\n"
     (skill_dir / "SKILL.md").write_text(skill_md, encoding="utf-8")
     return skill_dir
 

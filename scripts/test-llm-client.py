@@ -61,8 +61,7 @@ def parse_args() -> argparse.Namespace:
         "--action-schema",
         type=Path,
         help=(
-            "Path to action schema JSON file. "
-            "If omitted with --test-action, uses built-in schema."
+            "Path to action schema JSON file. If omitted with --test-action, uses built-in schema."
         ),
     )
     parser.add_argument(

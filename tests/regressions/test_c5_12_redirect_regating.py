@@ -263,8 +263,7 @@ def test_handle_http_request_named_integration_redirect_to_disallowed_path_is_de
 
 
 @responses.activate
-def test_handle_http_request_named_integration_no_credential_forward_to_disallowed_redirect_host(
-) -> None:
+def test_handle_http_request_named_integration_no_credential_to_disallowed_redirect_host() -> None:
     broker = RequestBroker(credentials=_credentials(), config=_broker_config())
     responses.add(
         responses.GET,

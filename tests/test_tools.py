@@ -173,9 +173,7 @@ def test_tools_shell_workdir_sets_cwd(tmp_path: Path) -> None:
     workdir.mkdir()
     tools = Tools(config={}, output_dir=str(tmp_path))
 
-    result = tools.execute(
-        ToolCall(tool="shell", args={"command": "pwd", "workdir": str(workdir)})
-    )
+    result = tools.execute(ToolCall(tool="shell", args={"command": "pwd", "workdir": str(workdir)}))
 
     assert result.exit_code == 0
     assert result.stdout.strip() == str(workdir.resolve())
@@ -197,9 +195,7 @@ def test_tools_shell_rejects_file_as_workdir(tmp_path: Path) -> None:
     target.write_text("x", encoding="utf-8")
     tools = Tools(config={}, output_dir=str(tmp_path))
 
-    result = tools.execute(
-        ToolCall(tool="shell", args={"command": "pwd", "workdir": str(target)})
-    )
+    result = tools.execute(ToolCall(tool="shell", args={"command": "pwd", "workdir": str(target)}))
 
     assert result.exit_code == 1
     assert "shell.workdir is not a directory" in result.stderr
@@ -243,9 +239,7 @@ def test_tools_shell_env_denylist_is_case_insensitive(tmp_path: Path) -> None:
 
 
 def test_tools_shell_env_denylist_can_be_replaced_by_config(tmp_path: Path) -> None:
-    tools = Tools(
-        config={"shell": {"env_denylist": ["INTERNAL_*"]}}, output_dir=str(tmp_path)
-    )
+    tools = Tools(config={"shell": {"env_denylist": ["INTERNAL_*"]}}, output_dir=str(tmp_path))
 
     allowed = tools.execute(
         ToolCall(tool="shell", args={"command": 'printf "$MY_KEY"', "env": {"MY_KEY": "ok"}})
@@ -274,9 +268,7 @@ def test_tools_shell_env_denylist_falls_back_when_config_is_malformed(tmp_path: 
 def test_tools_shell_env_rejects_invalid_name(tmp_path: Path) -> None:
     tools = Tools(config={}, output_dir=str(tmp_path))
 
-    result = tools.execute(
-        ToolCall(tool="shell", args={"command": "env", "env": {"1BAD": "x"}})
-    )
+    result = tools.execute(ToolCall(tool="shell", args={"command": "env", "env": {"1BAD": "x"}}))
 
     assert result.exit_code == 1
     assert "environment variable names" in result.stderr
@@ -491,9 +483,7 @@ def test_tools_web_fetch_calls_broker_with_expected_payload() -> None:
     result = tools.execute(ToolCall(tool="web_fetch", args={"url": "https://example.com"}))
 
     assert result.exit_code == 0
-    assert broker.calls == [
-        ("broker", {"action": "web_fetch", "url": "https://example.com"})
-    ]
+    assert broker.calls == [("broker", {"action": "web_fetch", "url": "https://example.com"})]
     payload = _unwrap_data(result.stdout)
     assert payload["body"] == "hello"
 
@@ -695,10 +685,7 @@ def test_tools_http_request_rejects_missing_success_envelope() -> None:
 
     assert result.exit_code == 1
     assert result.stdout == ""
-    assert (
-        result.stderr
-        == "invalid broker response for http_request: missing success envelope."
-    )
+    assert result.stderr == "invalid broker response for http_request: missing success envelope."
 
 
 def test_tools_does_not_emit_legacy_web_search_key_warning(
