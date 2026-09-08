@@ -5,6 +5,14 @@ Pre-1.0 semantic versioning: minor versions may add features.
 ## [Unreleased]
 
 ### Added
+- `agent/files.py`, the path policy every file-naming tool goes through:
+  absolute POSIX paths only, no `~` expansion, `..` refused rather than
+  collapsed, containment against a root allowlist of at most 16 roots, and a
+  write-side symlink walk that refuses a component pointing out of the roots.
+  Refusals are returned values that never quote a resolved host path. Fire
+  roots default to `/output`, `/workspace` and `/tmp/strangeclaw-work`; Yolo
+  roots default to `<cwd>/workspace` plus the session outputs directory, never
+  the home directory.
 - `web_fetch` read observations carry `from_cache`, true when the page was
   served from the guest-side cache and no broker call was made, so paging cost
   is visible in a session journal.
