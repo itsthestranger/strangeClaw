@@ -15,6 +15,12 @@ Pre-1.0 semantic versioning: minor versions may add features.
 - `skill-creator` skill: `scripts/init_skill.py` scaffolds a minimal valid
   skill directory and `scripts/quick_validate.py` checks frontmatter,
   description length, leftover placeholders and bundled-file references.
+- `checkpoint-and-resume` skill: `scripts/patch_out.sh` commits work in
+  progress onto a timestamped checkpoint branch, leaves the original branch
+  clean, and exports a patch series into `/output/checkpoints/`. The loop
+  checkpoint ties the summary's Next Steps and Blocked sections to when a
+  resumable `agent_done` should fire. The credentialed push half is out of
+  scope until a host-side version-control service exists.
 
 ### Changed
 - `agent_read_skill_file` pages skill reference files instead of hard-truncating
