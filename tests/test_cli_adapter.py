@@ -98,6 +98,87 @@ def test_run_handles_plan_approval_and_done(
     assert "Success: All good." in output
 
 
+def test_show_plan_without_step_status_renders_exactly_as_before(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    adapter = CLIAdapter(sandbox=FakeSandbox(events=[]), input_func=lambda _: "")
+
+    adapter.show({"type": "message", "role": "plan", "content": {"steps": ["one", "two"]}})
+
+    output = capsys.readouterr().out
+    assert output == (
+        "\nPlan:\n" + json.dumps({"steps": ["one", "two"]}, ensure_ascii=True, indent=2) + "\n"
+    )
+
+
+def test_show_plan_renders_step_status_markers_when_present(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    adapter = CLIAdapter(sandbox=FakeSandbox(events=[]), input_func=lambda _: "")
+
+    adapter.show(
+        {
+            "type": "message",
+            "role": "plan",
+            "content": {
+                "goal": "Ship it",
+                "steps": ["first", "second", "third"],
+                "step_status": ["completed", "in_progress", "pending"],
+            },
+        }
+    )
+
+    output = capsys.readouterr().out
+    assert output == "\nPlan:\nGoal: Ship it\n[x] first\n[>] second\n[ ] third\n"
+
+
+def test_run_plan_update_does_not_reprompt_for_approval(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    sandbox = FakeSandbox(
+        events=[
+            {"type": "message", "role": "plan", "content": {"steps": ["one"]}},
+            {
+                "type": "message",
+                "role": "plan",
+                "content": {
+                    "goal": "g",
+                    "steps": ["one"],
+                    "step_status": ["completed"],
+                    "referenced_skills": [],
+                    "update": True,
+                },
+            },
+            {
+                "type": "action",
+                "tool": "agent_update_plan",
+                "args": {"steps": [{"step": "one", "status": "completed"}]},
+                "result": {"exit_code": 0, "stdout": "Plan updated: 1/1 completed.", "stderr": ""},
+            },
+            {"type": "done", "success": True, "reply": "All good.", "state": {}, "files": []},
+        ]
+    )
+    # Only one approval answer ("y") is queued. If the update wrongly re-prompted
+    # for approval, the next answer ("/quit") would be consumed instead and the
+    # run would exit before reaching "done".
+    answers = iter(["Build it", "y", "/quit"])
+    adapter = CLIAdapter(
+        sandbox=sandbox,
+        approval_mode="review",
+        input_func=lambda _: next(answers),
+    )
+
+    adapter.run()
+
+    assert sandbox.sent == [{"type": "user_reply", "approved": True, "text": ""}]
+    output = capsys.readouterr().out
+    assert "[x] one" in output
+    assert "Success: All good." in output
+
+
 def test_run_handles_clarification_reply(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

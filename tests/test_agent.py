@@ -2514,6 +2514,317 @@ def test_agent_mid_task_activation_survives_a_replan(tmp_path: Path) -> None:
     assert done["state"]["plan"]["referenced_skills"] == ["demo"]
 
 
+# --------------------------------------------------------------- agent_update_plan
+
+
+def test_agent_update_plan_updates_plan_and_shows_statuses_in_prompt(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+
+    scripted_llm = ScriptedLLM(
+        responses=[
+            _plan_response(),
+            _action_response(
+                "agent_update_plan",
+                {
+                    "steps": [
+                        {"step": "first", "status": "completed"},
+                        {"step": "second", "status": "in_progress"},
+                        {"step": "third", "status": "pending"},
+                    ],
+                    "explanation": "moved on to step two",
+                },
+            ),
+            _action_response("agent_done", {"reply": "ok"}),
+        ]
+    )
+
+    events = _run_agent(scripted_llm=scripted_llm, skills_root=skills_root)
+
+    updates = _actions(events, "agent_update_plan")
+    assert len(updates) == 1
+    assert updates[0]["result"]["exit_code"] == 0
+    assert updates[0]["result"]["stdout"] == "Plan updated: 1/3 completed, step 2 in progress."
+
+    plan_events = [e for e in events if e.get("type") == "message" and e.get("role") == "plan"]
+    assert len(plan_events) == 2
+    assert plan_events[0]["content"].get("update") is None
+    updated_content = plan_events[1]["content"]
+    assert updated_content["steps"] == ["first", "second", "third"]
+    assert updated_content["step_status"] == ["completed", "in_progress", "pending"]
+    assert updated_content["update"] is True
+
+    # The prompt shows the statuses next to the steps on the next turn.
+    payloads = _execution_payloads(scripted_llm)
+    assert payloads[-1]["plan"]["steps"] == ["first", "second", "third"]
+    assert payloads[-1]["plan"]["step_status"] == ["completed", "in_progress", "pending"]
+
+    done = events[-1]
+    assert done["state"]["plan"]["step_status"] == ["completed", "in_progress", "pending"]
+
+
+def test_agent_update_plan_all_completed_omits_in_progress_clause(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+
+    scripted_llm = ScriptedLLM(
+        responses=[
+            _plan_response(),
+            _action_response(
+                "agent_update_plan",
+                {"steps": [{"step": "only step", "status": "completed"}]},
+            ),
+            _action_response("agent_done", {"reply": "ok"}),
+        ]
+    )
+
+    events = _run_agent(scripted_llm=scripted_llm, skills_root=skills_root)
+
+    updates = _actions(events, "agent_update_plan")
+    assert updates[0]["result"]["exit_code"] == 0
+    assert updates[0]["result"]["stdout"] == "Plan updated: 1/1 completed."
+
+    plan_events = [e for e in events if e.get("type") == "message" and e.get("role") == "plan"]
+    assert len(plan_events) == 2
+    assert plan_events[1]["content"]["step_status"] == ["completed"]
+
+
+def test_agent_update_plan_rejects_an_invalid_status(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+
+    scripted_llm = ScriptedLLM(
+        responses=[
+            _plan_response(),
+            _action_response(
+                "agent_update_plan",
+                {"steps": [{"step": "first", "status": "bogus"}]},
+            ),
+            _action_response("agent_done", {"reply": "ok"}),
+        ]
+    )
+
+    events = _run_agent(scripted_llm=scripted_llm, skills_root=skills_root)
+
+    updates = _actions(events, "agent_update_plan")
+    assert updates[0]["result"]["exit_code"] == 1
+    assert "status must be one of" in updates[0]["result"]["stderr"]
+
+    # The plan is unchanged: no second plan message, and the next prompt still
+    # carries the original steps with no step_status.
+    plan_events = [e for e in events if e.get("type") == "message" and e.get("role") == "plan"]
+    assert len(plan_events) == 1
+    payloads = _execution_payloads(scripted_llm)
+    assert "step_status" not in payloads[-1]["plan"]
+    assert payloads[-1]["plan"]["steps"] == ["work"]
+
+
+def test_agent_update_plan_rejects_two_in_progress_steps(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+
+    scripted_llm = ScriptedLLM(
+        responses=[
+            _plan_response(),
+            _action_response(
+                "agent_update_plan",
+                {
+                    "steps": [
+                        {"step": "first", "status": "in_progress"},
+                        {"step": "second", "status": "in_progress"},
+                    ]
+                },
+            ),
+            _action_response("agent_done", {"reply": "ok"}),
+        ]
+    )
+
+    events = _run_agent(scripted_llm=scripted_llm, skills_root=skills_root)
+
+    updates = _actions(events, "agent_update_plan")
+    assert updates[0]["result"]["exit_code"] == 1
+    assert "at most one status=in_progress" in updates[0]["result"]["stderr"]
+    plan_events = [e for e in events if e.get("type") == "message" and e.get("role") == "plan"]
+    assert len(plan_events) == 1
+
+
+def test_agent_update_plan_rejects_more_than_thirty_steps(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+
+    too_many_steps = [{"step": f"step {i}", "status": "pending"} for i in range(31)]
+    scripted_llm = ScriptedLLM(
+        responses=[
+            _plan_response(),
+            _action_response("agent_update_plan", {"steps": too_many_steps}),
+            _action_response("agent_done", {"reply": "ok"}),
+        ]
+    )
+
+    events = _run_agent(scripted_llm=scripted_llm, skills_root=skills_root)
+
+    updates = _actions(events, "agent_update_plan")
+    assert updates[0]["result"]["exit_code"] == 1
+    assert "at most 30 items" in updates[0]["result"]["stderr"]
+    plan_events = [e for e in events if e.get("type") == "message" and e.get("role") == "plan"]
+    assert len(plan_events) == 1
+
+
+def test_agent_update_plan_then_replan_drops_step_status_but_keeps_referenced_skills(
+    tmp_path: Path,
+) -> None:
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+    _build_temp_skill(skills_root, name="demo")
+
+    scripted_llm = ScriptedLLM(
+        responses=[
+            _plan_response(),  # first plan: no skills
+            _action_response("agent_activate_skill", {"skill": "demo"}),
+            _action_response(
+                "agent_update_plan",
+                {"steps": [{"step": "work", "status": "in_progress"}]},
+            ),
+            _action_response("agent_replan", {"feedback": "changed approach"}),
+            _plan_response(),  # replanned: the model forgets to reference demo
+            _action_response("agent_done", {"reply": "ok"}),
+        ]
+    )
+
+    events = _run_agent(scripted_llm=scripted_llm, skills_root=skills_root)
+
+    plan_events = [e for e in events if e.get("type") == "message" and e.get("role") == "plan"]
+    assert len(plan_events) == 3  # initial, update, replanned
+    assert plan_events[1]["content"]["update"] is True
+
+    payloads = _execution_payloads(scripted_llm)
+    # The replanned plan is brand-new, so it carries no step_status, but the
+    # mid-task skill activation still survives the replan.
+    assert "step_status" not in payloads[-1]["plan"]
+    assert payloads[-1]["plan"]["referenced_skills"] == ["demo"]
+
+    done = events[-1]
+    assert done["state"]["plan"]["referenced_skills"] == ["demo"]
+    assert "step_status" not in done["state"]["plan"]
+
+
+def test_agent_update_plan_in_review_mode_does_not_reprompt_for_approval(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+
+    scripted_llm = ScriptedLLM(
+        responses=[
+            _plan_response(),
+            _action_response(
+                "agent_update_plan",
+                {"steps": [{"step": "work", "status": "completed"}]},
+            ),
+            _action_response("agent_done", {"reply": "ok"}),
+        ]
+    )
+    host_transport, agent_transport = InProcessTransport.pair()
+    agent = Agent(
+        transport=agent_transport,
+        skills_dir=str(skills_root),
+        llm_runtime=scripted_llm,
+    )
+    worker = threading.Thread(target=agent.run)
+    worker.start()
+    host_transport.send(_task_event(approval_mode="review"))
+    # Only one reply is queued: the initial plan's approval. If an update
+    # mistakenly asked for approval too, the agent would block waiting for a
+    # second `user_reply` that never arrives, and this would time out.
+    events = _collect_until_done(
+        host_transport,
+        review_replies=[{"type": "user_reply", "approved": True, "text": ""}],
+    )
+    worker.join(timeout=2.0)
+    assert not worker.is_alive()
+
+    plan_events = [e for e in events if e.get("type") == "message" and e.get("role") == "plan"]
+    assert len(plan_events) == 2
+    assert plan_events[1]["content"]["update"] is True
+    assert events[-1]["reply"] == "ok"
+
+
+def test_normalize_plan_preserves_matching_step_status_and_drops_mismatched(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+    host_transport, agent_transport = InProcessTransport.pair()
+    agent = Agent(
+        transport=agent_transport,
+        skills_dir=str(skills_root),
+        llm_runtime=ScriptedLLM(responses=[]),
+    )
+    del host_transport
+
+    matching = agent._normalize_plan(
+        {"goal": "g", "steps": ["a", "b"], "step_status": ["pending", "completed"]},
+        goal="g",
+    )
+    assert matching["step_status"] == ["pending", "completed"]
+
+    mismatched_length = agent._normalize_plan(
+        {"goal": "g", "steps": ["a", "b"], "step_status": ["pending"]},
+        goal="g",
+    )
+    assert "step_status" not in mismatched_length
+
+    invalid_value = agent._normalize_plan(
+        {"goal": "g", "steps": ["a", "b"], "step_status": ["pending", "bogus"]},
+        goal="g",
+    )
+    assert "step_status" not in invalid_value
+
+    absent = agent._normalize_plan({"goal": "g", "steps": ["a", "b"]}, goal="g")
+    assert "step_status" not in absent
+
+
+# --------------------------------------------------------------- skills status message
+
+
+def test_agent_surfaces_skill_load_diagnostics_as_a_status_message_once_per_task(
+    tmp_path: Path,
+) -> None:
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+    _build_temp_skill(skills_root, name="demo")
+    broken = skills_root / "broken"
+    broken.mkdir()
+    (broken / "SKILL.md").write_text("---\nname: broken\n---\nBody\n", encoding="utf-8")
+
+    scripted_llm = ScriptedLLM(
+        responses=[
+            _plan_response(),
+            _action_response("agent_done", {"reply": "ok"}),
+        ]
+    )
+
+    events = _run_agent(scripted_llm=scripted_llm, skills_root=skills_root)
+
+    status_events = [e for e in events if e.get("type") == "message" and e.get("role") == "status"]
+    assert len(status_events) == 1
+    assert status_events[0]["content"] == "1 skill loaded, 1 skipped: broken (missing_description)."
+
+
+def test_agent_sends_no_status_message_when_skills_load_cleanly(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+    _build_temp_skill(skills_root, name="demo")
+
+    scripted_llm = ScriptedLLM(
+        responses=[
+            _plan_response(),
+            _action_response("agent_done", {"reply": "ok"}),
+        ]
+    )
+
+    events = _run_agent(scripted_llm=scripted_llm, skills_root=skills_root)
+
+    status_events = [e for e in events if e.get("type") == "message" and e.get("role") == "status"]
+    assert status_events == []
+
+
 def test_agent_list_skills_returns_the_index_and_load_diagnostics(tmp_path: Path) -> None:
     skills_root = tmp_path / "skills"
     skills_root.mkdir(parents=True, exist_ok=True)

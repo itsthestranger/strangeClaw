@@ -70,7 +70,10 @@ EXECUTION_SYSTEM_PROMPT = (
     "For done use args.reply. For clarify use args.question. "
     "For replan you may set args.feedback. "
     "Clarify may also offer args.options (2-6 short tappable choices) and "
-    "set args.allow_free_text to say whether an open-ended reply is still accepted."
+    "set args.allow_free_text to say whether an open-ended reply is still accepted. "
+    "Keep the plan current as steps complete or change by calling "
+    "tool='agent_update_plan' with the full replacement args.steps (each a step and its "
+    "status: pending, in_progress, or completed, with at most one in_progress at a time)."
 )
 
 # Execution-loop invariants:
@@ -168,7 +171,12 @@ _CONTROL_TOOL_REPLAN = "agent_replan"
 _CONTROL_TOOL_READ_SKILL_FILE = "agent_read_skill_file"
 _CONTROL_TOOL_LIST_SKILLS = "agent_list_skills"
 _CONTROL_TOOL_ACTIVATE_SKILL = "agent_activate_skill"
+_CONTROL_TOOL_UPDATE_PLAN = "agent_update_plan"
 _CONTROL_TOOL_DECISION_ERROR = "agent_decision_error"
+
+# Ordered so an error message naming the allowed statuses reads naturally.
+_PLAN_STEP_STATUSES: tuple[str, ...] = ("pending", "in_progress", "completed")
+_PLAN_MAX_STEPS = 30
 
 # Default ceiling on how many skills may be activated for one task, counting
 # both the plan's referenced_skills and mid-task activations. Overridable via
@@ -289,6 +297,52 @@ _CONTROL_TOOL_SCHEMAS: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": _CONTROL_TOOL_UPDATE_PLAN,
+        "description": (
+            "Replace the plan's step list and mark each step's progress, so adapters can "
+            "show live progress instead of a static plan. Call this as steps complete or "
+            "as the plan's shape changes; goal and referenced_skills are untouched."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "steps": {
+                    "type": "array",
+                    "maxItems": _PLAN_MAX_STEPS,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "step": {
+                                "type": "string",
+                                "description": "Short description of this step.",
+                            },
+                            "status": {
+                                "type": "string",
+                                "enum": list(_PLAN_STEP_STATUSES),
+                                "description": (
+                                    "One of pending, in_progress, completed. At most one "
+                                    "step across the whole list may be in_progress."
+                                ),
+                            },
+                        },
+                        "required": ["step", "status"],
+                        "additionalProperties": False,
+                    },
+                    "description": (
+                        f"The full replacement step list, up to {_PLAN_MAX_STEPS} items. "
+                        "The model may add, remove, or reword steps here."
+                    ),
+                },
+                "explanation": {
+                    "type": "string",
+                    "description": "Optional one-line note on what changed and why.",
+                },
+            },
+            "required": ["steps"],
+            "additionalProperties": False,
+        },
+    },
 ]
 _CONTROL_TOOL_NAMES = {schema["name"] for schema in _CONTROL_TOOL_SCHEMAS}
 
@@ -345,6 +399,43 @@ def _validate_clarify_options(options_raw: Any) -> list[dict[str, str]] | str:
             entry["description"] = description
         parsed.append(entry)
     return parsed
+
+
+def _validate_update_plan_steps(steps_raw: Any) -> tuple[list[str], list[str]] | str:
+    """Validate ``agent_update_plan`` ``args.steps``.
+
+    Returns ``(steps, step_status)`` -- two parallel lists -- on success, or an
+    error message string on failure, routed through the same
+    ``_emit_control_action_error`` path used for every other malformed
+    control-tool argument. Nothing is mutated on failure.
+    """
+    if not isinstance(steps_raw, list) or not steps_raw:
+        return "agent_update_plan args.steps must be a non-empty array."
+    if len(steps_raw) > _PLAN_MAX_STEPS:
+        return f"agent_update_plan args.steps must have at most {_PLAN_MAX_STEPS} items."
+
+    steps: list[str] = []
+    step_status: list[str] = []
+    in_progress_count = 0
+    for index, item in enumerate(steps_raw):
+        if not isinstance(item, dict):
+            return f"agent_update_plan args.steps[{index}] must be an object."
+        step_text = item.get("step")
+        if not isinstance(step_text, str) or not step_text.strip():
+            return f"agent_update_plan args.steps[{index}].step must be a non-empty string."
+        status = item.get("status")
+        if status not in _PLAN_STEP_STATUSES:
+            return (
+                f"agent_update_plan args.steps[{index}].status must be one of "
+                f"{', '.join(_PLAN_STEP_STATUSES)}."
+            )
+        if status == "in_progress":
+            in_progress_count += 1
+            if in_progress_count > 1:
+                return "agent_update_plan args.steps may have at most one status=in_progress."
+        steps.append(step_text.strip())
+        step_status.append(status)
+    return steps, step_status
 
 
 _SPAWN_SUBAGENT_TOOL_NAME = "spawn_subagent"
@@ -654,6 +745,13 @@ class Agent:
         self._history_summary = None
         self._history_summarized_count = 0
         self._overflow_recovery_attempted = False
+        if self._skills.diagnostics():
+            # Surfaces the same load summary `agent_list_skills` and the planning
+            # prompt already carry, once per task, so a broken SKILL.md is visible
+            # to the operator without reading logs.
+            self._send(
+                {"type": "message", "role": "status", "content": self._skills.summary_line()}
+            )
 
         history, plan = self._resume_context(task_event)
         try:
@@ -887,11 +985,19 @@ class Agent:
                 referenced_skills = [
                     str(name).strip() for name in raw_refs if isinstance(name, str) and name.strip()
                 ]
-            return {
+            normalized: dict[str, Any] = {
                 "goal": normalized_goal,
                 "steps": steps,
                 "referenced_skills": referenced_skills,
             }
+            raw_status = plan.get("step_status")
+            if (
+                isinstance(raw_status, list)
+                and len(raw_status) == len(steps)
+                and all(status in _PLAN_STEP_STATUSES for status in raw_status)
+            ):
+                normalized["step_status"] = list(raw_status)
+            return normalized
         if isinstance(plan, str):
             return {"goal": goal, "steps": [plan], "referenced_skills": []}
         return {"goal": goal, "steps": [], "referenced_skills": []}
@@ -1312,6 +1418,12 @@ class Agent:
                 "replanned": True,
             }
 
+        if control_tool == _CONTROL_TOOL_UPDATE_PLAN:
+            return self._handle_update_plan(
+                decision=decision,
+                current_plan=current_plan,
+            )
+
         if control_tool == _CONTROL_TOOL_LIST_SKILLS:
             return self._handle_list_skills(
                 current_plan=current_plan,
@@ -1538,6 +1650,75 @@ class Agent:
                 "files": files,
                 "activated_skills": sorted(activated_skills),
             },
+        }
+        self._send(action_event)
+        return {"done": False, "plan": current_plan, "observation": action_event}
+
+    def _handle_update_plan(
+        self,
+        *,
+        decision: ToolCall,
+        current_plan: Any,
+    ) -> dict[str, Any]:
+        """Handle ``agent_update_plan``: replace the step list and its statuses.
+
+        ``current_plan`` is mutated in place rather than replaced, so ``goal``
+        and ``referenced_skills`` -- including any mid-task activations
+        ``_merge_mid_task_refs`` folded in -- survive untouched. On success this
+        emits a ``message role="plan"`` carrying the structured plan (marked
+        ``update: True`` so adapters/coordinator can tell it apart from the
+        initial plan and not re-trigger review approval) plus an ``action``
+        observation for the model.
+        """
+        parsed = _validate_update_plan_steps(decision.args.get("steps"))
+        if isinstance(parsed, str):
+            error_event = self._emit_control_action_error(
+                tool=_CONTROL_TOOL_UPDATE_PLAN,
+                args=decision.args,
+                message=parsed,
+            )
+            return {"done": False, "plan": current_plan, "observation": error_event}
+        steps, step_status = parsed
+
+        explanation_raw = decision.args.get("explanation")
+        if explanation_raw is not None and not isinstance(explanation_raw, str):
+            error_event = self._emit_control_action_error(
+                tool=_CONTROL_TOOL_UPDATE_PLAN,
+                args=decision.args,
+                message="agent_update_plan args.explanation must be a string when provided.",
+            )
+            return {"done": False, "plan": current_plan, "observation": error_event}
+
+        current_plan["steps"] = steps
+        current_plan["step_status"] = step_status
+
+        completed = sum(1 for status in step_status if status == "completed")
+        in_progress_step = next(
+            (index for index, status in enumerate(step_status, start=1) if status == "in_progress"),
+            None,
+        )
+        summary = f"Plan updated: {completed}/{len(steps)} completed"
+        summary += (
+            f", step {in_progress_step} in progress." if in_progress_step is not None else "."
+        )
+
+        plan_message: dict[str, Any] = {
+            "goal": current_plan.get("goal"),
+            "steps": steps,
+            "step_status": step_status,
+            "referenced_skills": current_plan.get("referenced_skills", []),
+            # Distinguishes a mid-task progress update from the initial plan so
+            # adapters/coordinator don't treat it as a fresh approval request --
+            # see the `review`-mode note on the `agent_update_plan` backlog task.
+            "update": True,
+        }
+        self._send({"type": "message", "role": "plan", "content": plan_message})
+
+        action_event = {
+            "type": "action",
+            "tool": _CONTROL_TOOL_UPDATE_PLAN,
+            "args": decision.args,
+            "result": asdict(ToolResult(exit_code=0, stdout=summary, stderr="")),
         }
         self._send(action_event)
         return {"done": False, "plan": current_plan, "observation": action_event}

@@ -291,7 +291,11 @@ class Coordinator:
             record = self._sessions.setdefault(session_id, _SessionRecord())
             if event.get("type") == "message":
                 role = event.get("role")
-                if role == "plan" and self._approval_mode == "review":
+                if (
+                    role == "plan"
+                    and self._approval_mode == "review"
+                    and not _is_plan_update(event)
+                ):
                     record.pending_role = "plan"
                 elif role == "clarification":
                     record.pending_role = "clarification"
@@ -483,7 +487,11 @@ class _SessionWorker:
                     continue
 
                 role = event.get("role")
-                if role == "plan" and self._task_event.get("approval_mode") == "review":
+                if (
+                    role == "plan"
+                    and self._task_event.get("approval_mode") == "review"
+                    and not _is_plan_update(event)
+                ):
                     reply = self._wait_for_reply()
                     if reply is None:
                         return
@@ -525,3 +533,15 @@ class _SessionWorker:
                 "content": content,
             }
         )
+
+
+def _is_plan_update(event: dict[str, Any]) -> bool:
+    """Whether a ``plan`` message is an ``agent_update_plan`` progress update.
+
+    The initial plan is the one-time approval request in ``review`` mode; an
+    update republishes the plan with ``content.update`` set so adapters can
+    render progress, and must neither block the worker waiting for a reply nor
+    re-arm ``pending_role``.
+    """
+    content = event.get("content")
+    return isinstance(content, dict) and content.get("update") is True

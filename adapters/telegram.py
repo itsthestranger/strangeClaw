@@ -52,6 +52,13 @@ CHOICE_SESSION_KEY_CHARS = 16
 CHOICE_TOKEN_BYTES = 4
 CHOICE_EXPIRED_ANSWER = "This choice has expired."
 CHOICE_REQUIRED_MESSAGE = "Please choose one of the options above."
+# Markers rendered before each step when the plan carries `step_status`
+# (added by `agent_update_plan`); escaped like any other MarkdownV2 text.
+_STEP_STATUS_MARKERS = {
+    "pending": "[ ]",
+    "in_progress": "[>]",
+    "completed": "[x]",
+}
 UNAUTHORIZED_MESSAGE = "You are not authorized to use this bot."
 LOGGER = logging.getLogger(__name__)
 
@@ -155,7 +162,8 @@ class TelegramAdapter:
             content = event.get("content")
             if role == "plan":
                 text = self._format_plan(content)
-                if self._approval_mode == "review":
+                is_update = isinstance(content, dict) and content.get("update") is True
+                if self._approval_mode == "review" and not is_update:
                     prompt = self._escape_markdown_v2(
                         "Reply with 'approve' to continue, or send feedback to revise the plan."
                     )
@@ -795,16 +803,34 @@ class TelegramAdapter:
 
     @staticmethod
     def _format_plan(content: Any) -> str:
+        """Render a plan message, adding `[x]/[>]/[ ]` markers when available.
+
+        A plan with no `step_status` (or a malformed one) renders exactly as
+        before those markers existed: numbered steps, no marker prefix.
+        """
         if isinstance(content, dict):
             goal = content.get("goal")
             steps = content.get("steps")
+            statuses = content.get("step_status")
+            markers: list[str] | None = None
+            if (
+                isinstance(steps, list)
+                and isinstance(statuses, list)
+                and len(statuses) == len(steps)
+                and all(status in _STEP_STATUS_MARKERS for status in statuses)
+            ):
+                markers = [_STEP_STATUS_MARKERS[status] for status in statuses]
             lines: list[str] = ["*Plan*"]
             if isinstance(goal, str) and goal.strip():
                 lines.append(f"*Goal:* {TelegramAdapter._escape_markdown_v2(goal.strip())}")
             if isinstance(steps, list):
                 for index, step in enumerate(steps, start=1):
-                    if isinstance(step, str):
-                        lines.append(f"{index}\\. {TelegramAdapter._escape_markdown_v2(step)}")
+                    if not isinstance(step, str):
+                        continue
+                    prefix = ""
+                    if markers is not None:
+                        prefix = f"{TelegramAdapter._escape_markdown_v2(markers[index - 1])} "
+                    lines.append(f"{prefix}{index}\\. {TelegramAdapter._escape_markdown_v2(step)}")
             return "\n".join(lines)
         return f"*Plan*\n{TelegramAdapter._escape_markdown_v2(TelegramAdapter._to_text(content))}"
 

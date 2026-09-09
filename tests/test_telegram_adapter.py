@@ -316,6 +316,81 @@ def test_show_plan_review_uses_text_approval_prompt_without_buttons() -> None:
     assert "Reply with" in bot.messages[0]["text"]
 
 
+def test_show_plan_without_step_status_renders_exactly_as_before() -> None:
+    adapter = TelegramAdapter(sandbox_factory=lambda: object(), token="token", approval_mode="auto")
+    bot = FakeBot()
+    adapter._application = FakeApplication(bot)  # noqa: SLF001
+
+    asyncio.run(
+        adapter.show(
+            {
+                "type": "message",
+                "role": "plan",
+                "content": {"goal": "Ship it", "steps": ["one", "two"]},
+            },
+            chat_id=7,
+        )
+    )
+
+    assert bot.messages[0]["text"] == ("*Plan*\n*Goal:* Ship it\n1\\. one\n2\\. two")
+
+
+def test_show_plan_renders_step_status_markers_when_present() -> None:
+    adapter = TelegramAdapter(sandbox_factory=lambda: object(), token="token", approval_mode="auto")
+    bot = FakeBot()
+    adapter._application = FakeApplication(bot)  # noqa: SLF001
+
+    asyncio.run(
+        adapter.show(
+            {
+                "type": "message",
+                "role": "plan",
+                "content": {
+                    "goal": "Ship it",
+                    "steps": ["first", "second", "third"],
+                    "step_status": ["completed", "in_progress", "pending"],
+                },
+            },
+            chat_id=7,
+        )
+    )
+
+    assert bot.messages[0]["text"] == (
+        "*Plan*\n*Goal:* Ship it\n\\[x\\] 1\\. first\n\\[\\>\\] 2\\. second\n\\[ \\] 3\\. third"
+    )
+
+
+def test_show_plan_update_does_not_show_the_approval_prompt() -> None:
+    adapter = TelegramAdapter(
+        sandbox_factory=lambda: object(),
+        token="token",
+        approval_mode="review",
+    )
+    bot = FakeBot()
+    adapter._application = FakeApplication(bot)  # noqa: SLF001
+
+    asyncio.run(
+        adapter.show(
+            {
+                "type": "message",
+                "role": "plan",
+                "content": {
+                    "goal": "g",
+                    "steps": ["one"],
+                    "step_status": ["completed"],
+                    "referenced_skills": [],
+                    "update": True,
+                },
+            },
+            chat_id=7,
+        )
+    )
+
+    assert len(bot.messages) == 1
+    assert "Reply with" not in bot.messages[0]["text"]
+    assert "\\[x\\] 1\\. one" in bot.messages[0]["text"]
+
+
 def test_send_done_files_reports_upload_limit(monkeypatch: pytest.MonkeyPatch) -> None:
     del monkeypatch
     adapter = TelegramAdapter(

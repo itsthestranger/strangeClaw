@@ -103,6 +103,15 @@ not consulted again after the plan is accepted. It is a workflow affordance, not
 an enforcement boundary — enforcement is host-side, in the request broker (see
 [Credential Boundaries](#credential-boundaries)).
 
+Mid-execution, the model can call `agent_update_plan` to replace the plan's
+step list and mark each step `pending`, `in_progress`, or `completed` (at most
+one `in_progress` at a time), so adapters render live progress instead of a
+static plan. An update mutates the same plan object in place — `goal` and
+`referenced_skills` are untouched — and republishes a `message role="plan"`
+carrying `{goal, steps, step_status, referenced_skills}`. That message is
+marked as an update so it renders without re-triggering the one-time
+`review`-mode approval above.
+
 ## Execution Modes
 
 `yolo` mode runs directly on the host. It is intended for trusted local

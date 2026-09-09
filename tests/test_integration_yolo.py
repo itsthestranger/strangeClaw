@@ -334,6 +334,7 @@ def test_yolo_integration_resume_from_saved_state_skips_replanning() -> None:
             "agent_read_skill_file",
             "agent_list_skills",
             "agent_activate_skill",
+            "agent_update_plan",
         }
     )
     assert set(tool_names) == expected_names

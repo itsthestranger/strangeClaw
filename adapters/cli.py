@@ -16,6 +16,15 @@ class CLIExitRequested(RuntimeError):
     """Raised when the user requests application exit."""
 
 
+# Markers rendered before each step when the plan carries `step_status`
+# (added by `agent_update_plan`); a plan without it renders exactly as today.
+_STEP_STATUS_MARKERS = {
+    "pending": "[ ]",
+    "in_progress": "[>]",
+    "completed": "[x]",
+}
+
+
 class CLIAdapter:
     """CLI interaction contract."""
 
@@ -66,10 +75,11 @@ class CLIAdapter:
         event_type = event.get("type")
         if event_type == "message":
             role = event.get("role")
-            content = self._format_content(event.get("content"))
+            raw_content = event.get("content")
+            content = self._format_content(raw_content)
             if role == "plan":
                 print("\nPlan:")
-                print(content)
+                print(self._format_plan(raw_content))
                 return
             if role == "clarification":
                 raw_content = event.get("content")
@@ -156,7 +166,11 @@ class CLIAdapter:
                     if event.get("type") == "message":
                         role = event.get("role")
                         try:
-                            if role == "plan" and task["approval_mode"] == "review":
+                            if (
+                                role == "plan"
+                                and task["approval_mode"] == "review"
+                                and not self._is_plan_update(event)
+                            ):
                                 reply = self.get_reply("plan")
                                 self._sandbox.send({"type": "user_reply", **reply})
                             elif role == "clarification":
@@ -222,7 +236,11 @@ class CLIAdapter:
                 if event.get("type") == "message":
                     role = event.get("role")
                     try:
-                        if role == "plan" and task["approval_mode"] == "review":
+                        if (
+                            role == "plan"
+                            and task["approval_mode"] == "review"
+                            and not self._is_plan_update(event)
+                        ):
                             reply = self.get_reply("plan")
                             self._coordinator.submit_reply(
                                 session_id=self._session_id,
@@ -299,6 +317,45 @@ class CLIAdapter:
         if isinstance(content, str):
             return content
         return json.dumps(content, ensure_ascii=True, indent=2)
+
+    @staticmethod
+    def _format_plan(content: Any) -> str:
+        """Render a plan message, adding `[x]/[>]/[ ]` markers when available.
+
+        A plan with no `step_status` (or a malformed one) renders exactly as
+        before this method existed: the raw content, JSON-dumped if not a bare
+        string.
+        """
+        if isinstance(content, dict):
+            steps = content.get("steps")
+            statuses = content.get("step_status")
+            if (
+                isinstance(steps, list)
+                and isinstance(statuses, list)
+                and len(statuses) == len(steps)
+                and all(status in _STEP_STATUS_MARKERS for status in statuses)
+            ):
+                goal = content.get("goal")
+                lines: list[str] = []
+                if isinstance(goal, str) and goal.strip():
+                    lines.append(f"Goal: {goal.strip()}")
+                lines.extend(
+                    f"{_STEP_STATUS_MARKERS[status]} {step}"
+                    for step, status in zip(steps, statuses, strict=True)
+                    if isinstance(step, str)
+                )
+                return "\n".join(lines)
+        return CLIAdapter._format_content(content)
+
+    @staticmethod
+    def _is_plan_update(event: dict[str, Any]) -> bool:
+        """Whether a `role="plan"` message is an `agent_update_plan` progress update.
+
+        An update must not re-trigger the one-time `review`-mode plan approval
+        that a fresh plan does.
+        """
+        content = event.get("content")
+        return isinstance(content, dict) and content.get("update") is True
 
     @staticmethod
     def _is_exit_command(text: str) -> bool:

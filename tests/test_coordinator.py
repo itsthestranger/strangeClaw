@@ -132,6 +132,46 @@ def test_coordinator_routes_plan_reply_and_done(tmp_path: Path, monkeypatch: Any
     coordinator.stop_all()
 
 
+def test_coordinator_plan_update_does_not_wait_for_review_reply(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """A `plan` message marked `update: true` is progress, not an approval request.
+
+    In `review` mode the worker must not block on it and `pending_role` must not
+    be re-armed; otherwise an `agent_update_plan` call deadlocks the session.
+    """
+    monkeypatch.setenv("HOME", str(tmp_path))
+    sandbox = FakeSandbox(
+        events=[
+            {
+                "type": "message",
+                "role": "plan",
+                "content": {
+                    "goal": "g",
+                    "steps": ["one", "two"],
+                    "step_status": ["completed", "in_progress"],
+                    "referenced_skills": [],
+                    "update": True,
+                },
+            },
+            {"type": "done", "success": True, "reply": "ok", "state": {"goal": "g"}, "files": []},
+        ]
+    )
+    coordinator = Coordinator(
+        sandbox_factory=lambda: sandbox,
+        approval_mode="review",
+        llm_config={"model": "x", "api_key": "k"},
+    )
+    seen_events: list[dict[str, Any]] = []
+
+    status = coordinator.start_task(session_id="sess-1", text="task", sink=seen_events.append)
+    assert status == "started"
+    assert _wait_until(lambda: any(event.get("type") == "done" for event in seen_events))
+    assert coordinator.pending_role(session_id="sess-1") is None
+    assert all(event.get("type") != "user_reply" for event in sandbox.sent)
+    coordinator.stop_all()
+
+
 def test_coordinator_passes_session_id_to_sandbox_start(
     tmp_path: Path,
     monkeypatch: Any,
