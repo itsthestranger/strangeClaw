@@ -571,6 +571,17 @@ telegram:
 limit across all files from one task. Files over either cap are skipped, and the
 chat gets one notice naming both limits in megabytes.
 
+When the agent asks for clarification with options, Telegram sends the question
+with an inline keyboard: one button per option, with the option descriptions in
+the message body. Tapping a button submits that option's label as the reply
+verbatim; the message is then edited to show the choice and the buttons are
+removed. Buttons from an earlier prompt are dead: each prompt carries a fresh
+token, and a stale tap is answered "This choice has expired." without submitting
+anything. Taps from a chat outside `telegram.allowed_chat_ids` are refused the
+same way plain messages are. A typed reply is still accepted while buttons are
+live unless the agent set `allow_free_text: false`, in which case the chat is
+asked to pick an option instead. No configuration keys were added.
+
 ## Multiple Adapters
 
 Enable multiple adapters in one process:
