@@ -82,6 +82,31 @@ Pre-1.0 semantic versioning: minor versions may add features.
   references for the debugging loop and sandbox-safe dependency management. It
   is the first bundled skill exercising stage-3 disclosure with `scripts/`,
   `references/` and `assets/` end to end.
+- `files:` config section: `allowed_roots` (at most 16 absolute POSIX roots) and
+  the `max_read_chars`, `max_write_bytes`, `max_list_entries` caps, validated at
+  config load and fatal when wrong. Yolo expands `~` and cwd-relative roots on
+  the host, so no runtime and no guest ever sees a tilde; Fire refuses both
+  spellings because its roots are guest paths, and the validated section now
+  crosses to the guest via MMDS as strings and ints.
+- `shell_start`, `shell_poll`, `shell_write` and `shell_kill`: run a command in
+  the background, read its output as it arrives (paged, never dropped in the
+  middle), feed its stdin, and stop it, for dev servers, long test runs and
+  programs that prompt. All four sit behind one config toggle,
+  `tools.shell_sessions` (default off), bounded by `shell.max_sessions`,
+  `shell.session_buffer_bytes` and `shell.session_max_seconds`, which reach a
+  Fire guest too. Sessions are per-agent and per-task: a subagent never sees its
+  parent's sessions, and every session is killed and forgotten when a task ends,
+  including at the end of a single-task Yolo run.
+- `agent_update_plan {steps: [{step, status}], explanation?}` lets the model
+  replace the plan's step list and mark each step `pending`, `in_progress` or
+  `completed` (at most one `in_progress`). It mutates the plan in place, so
+  `goal` and `referenced_skills` are untouched, and republishes the plan message
+  marked as an update so adapters and the coordinator render it without
+  re-triggering `review`-mode approval. CLI and Telegram show `[x]`, `[>]` and
+  `[ ]` markers per step; a plan without statuses renders as before.
+- A status message surfaces the skill discovery summary to the operator at task
+  start whenever a skill failed to load, so a broken `SKILL.md` is visible
+  without reading logs.
 
 ### Changed
 - `github` skill split into a short router `SKILL.md` plus five task-scoped
@@ -96,6 +121,16 @@ Pre-1.0 semantic versioning: minor versions may add features.
   reports `offset`, `chars_returned`, `total_chars` and `has_more`.
 
 ### Fixed
+- The Yolo agent's output directory was the literal `/output`, a path that
+  exists only in the Fire guest. It is now the per-session
+  `~/.strangeclaw/sessions/<id>/outputs`, created on demand and always an
+  allowed file-tool root.
+- The skill-creator's `references/strangeclaw-skill-format.md` matched the
+  `strangeclaw*.md` ignore pattern meant for the planning documents and was never
+  committed, so a fresh clone shipped a skill referencing a missing file. The
+  pattern is anchored to the repository root and the file is tracked.
+- Spill files under `<output_dir>/.logs/` are now removed at the end of a
+  single-task run, matching what the persistent loop already did on `stop`.
 - A clean `/exit` on an idle Fire session no longer prints
   `=== STRANGECLAW GUEST FATAL ===` to the guest console. The sandbox sends the
   guest a `stop` event and waits briefly for it to exit before closing the
