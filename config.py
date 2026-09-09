@@ -497,6 +497,20 @@ def _validate_skills_optional_fields(config: dict[str, Any]) -> None:
         raise ConfigError("Config field skills.max_file_chars must be greater than zero.")
     skills["max_file_chars"] = max_file_chars
 
+    # Validated only when present. The agent applies its own default (6), so an
+    # omitted key must stay omitted rather than being materialized here.
+    if "max_activated" in skills:
+        max_activated_raw = skills["max_activated"]
+        if isinstance(max_activated_raw, bool):
+            raise ConfigError("Config field skills.max_activated must be an integer.")
+        try:
+            max_activated = int(max_activated_raw)
+        except (TypeError, ValueError) as exc:
+            raise ConfigError("Config field skills.max_activated must be an integer.") from exc
+        if max_activated <= 0:
+            raise ConfigError("Config field skills.max_activated must be greater than zero.")
+        skills["max_activated"] = max_activated
+
 
 def _validate_host_services_optional_fields(config: dict[str, Any]) -> None:
     host_services = config.get("host_services")

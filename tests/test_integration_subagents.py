@@ -497,3 +497,76 @@ def test_fire_subagent_reads_session_file_and_exports_output(
     done = events[-1]
     artifact = next(f for f in done["files"] if f["path"] == f"subagents/{child_id}/result.txt")
     assert base64.b64decode(artifact["content_b64"]).decode("utf-8") == "session-data"
+
+
+def _write_marker_skill(skills_root: Path, name: str = "demo") -> None:
+    """Write a skill whose body and reference file carry unique markers."""
+    references = skills_root / name / "references"
+    references.mkdir(parents=True, exist_ok=True)
+    (skills_root / name / "SKILL.md").write_text(
+        f"---\nname: {name}\ndescription: Demo skill for subagents\n---\n\nMARKER-SKILL-BODY\n",
+        encoding="utf-8",
+    )
+    (references / "notes.md").write_text("MARKER-REFERENCE-CONTENT\n", encoding="utf-8")
+
+
+def test_yolo_subagent_activates_a_skill_mid_task(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A child gets the skill control tools too: it can discover and activate mid-task."""
+    monkeypatch.setattr("sandbox.yolo.load_secrets", lambda: {})
+    skills_root = tmp_path / "skills"
+    _write_marker_skill(skills_root)
+
+    llm = ScriptedLLM(
+        [
+            _plan(),  # parent plan
+            _spawn("follow the demo workflow", ["shell"]),
+            _plan(),  # child plan: references no skills
+            _tool("agent_list_skills", {}),  # child discovers what exists
+            _tool("agent_activate_skill", {"skill": "demo"}),  # ... and activates it
+            _tool("agent_read_skill_file", {"skill": "demo", "path": "references/notes.md"}),
+            _done("child: used the skill"),
+            _done("parent: done"),
+        ]
+    )
+    sandbox = YoloSandbox(
+        skills_dir=str(skills_root),
+        llm_runtime=llm,
+        agent_config=_subagent_config(),
+        output_dir=str(tmp_path / "output"),
+    )
+    sandbox.run(_task())
+    try:
+        events = _collect_yolo(sandbox)
+    finally:
+        sandbox.stop()
+
+    # The child's turns stay in the child: the parent still shows one action.
+    actions = [e for e in events if e["type"] == "action"]
+    assert [a["tool"] for a in actions] == ["spawn_subagent"]
+    envelope = _unwrap(actions[0]["result"]["stdout"])
+    assert envelope["status"] == "completed"
+    child_calls = [(e["tool"], e["exit_code"]) for e in envelope["events_summary"]]
+    assert ("agent_list_skills", 0) in child_calls
+    assert ("agent_activate_skill", 0) in child_calls
+    assert ("agent_read_skill_file", 0) in child_calls
+
+    # The activated SKILL.md reached the child's own execution context.
+    activated_payloads = [
+        payload
+        for payload in (_maybe_payload(call) for call in llm.calls)
+        if payload is not None and "demo" in payload.get("activated_skills", {})
+    ]
+    assert activated_payloads
+    assert "MARKER-SKILL-BODY" in activated_payloads[0]["activated_skills"]["demo"]["skill_md"]
+    assert activated_payloads[0]["plan"]["referenced_skills"] == ["demo"]
+
+
+def _maybe_payload(call: dict[str, Any]) -> dict[str, Any] | None:
+    content = call["messages"][1]["content"]
+    try:
+        parsed = json.loads(content)
+    except json.JSONDecodeError:
+        return None
+    return parsed if isinstance(parsed, dict) and "activated_skills" in parsed else None

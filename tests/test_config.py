@@ -880,3 +880,47 @@ def test_default_host_timezone_falls_back_to_utc(
     monkeypatch.setattr(config_module, "_LOCALTIME_PATH", link)
 
     assert default_host_timezone() == "UTC"
+
+
+def test_load_config_accepts_and_normalizes_skills_max_activated(tmp_path: Path) -> None:
+    config = _base_config(api_key="plain-key")
+    config["skills"]["max_activated"] = "3"
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    loaded = load_config(config_path)
+
+    assert loaded["skills"]["max_activated"] == 3
+
+
+def test_load_config_leaves_skills_max_activated_absent_when_unset(tmp_path: Path) -> None:
+    """The agent owns the default (6), so an omitted key must stay omitted."""
+    config = _base_config(api_key="plain-key")
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    loaded = load_config(config_path)
+
+    assert "max_activated" not in loaded["skills"]
+
+
+@pytest.mark.parametrize("value", [0, -1, "many", True, None])
+def test_load_config_rejects_invalid_skills_max_activated(tmp_path: Path, value: Any) -> None:
+    config = _base_config(api_key="plain-key")
+    config["skills"]["max_activated"] = value
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    with pytest.raises(ConfigError, match=r"skills\.max_activated"):
+        load_config(config_path)
+
+
+def test_fire_sanitizer_forwards_skills_max_activated_to_the_guest(tmp_path: Path) -> None:
+    config = _base_config(api_key="plain-key")
+    config["skills"]["max_activated"] = 4
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    loaded = load_config(config_path)
+
+    assert _sanitize_agent_config_for_mmds(loaded)["skills"]["max_activated"] == 4

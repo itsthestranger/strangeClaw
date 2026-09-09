@@ -2289,3 +2289,294 @@ _WEEKDAY_NAMES_FOR_TEST = {
     "Saturday",
     "Sunday",
 }
+
+
+# --------------------------------------------------------------- mid-task skills
+
+
+def _run_agent(
+    *,
+    scripted_llm: ScriptedLLM,
+    skills_root: Path,
+    agent_config: dict[str, Any] | None = None,
+    max_iterations: int = 6,
+) -> list[dict[str, Any]]:
+    """Run one task to completion and return every event the host saw."""
+    host_transport, agent_transport = InProcessTransport.pair()
+    agent = Agent(
+        transport=agent_transport,
+        skills_dir=str(skills_root),
+        agent_config=agent_config,
+        max_iterations=max_iterations,
+        llm_runtime=scripted_llm,
+    )
+    worker = threading.Thread(target=agent.run)
+    worker.start()
+    host_transport.send(_task_event())
+    events = _collect_until_done(host_transport)
+    worker.join(timeout=2.0)
+    assert not worker.is_alive()
+    return events
+
+
+def _plan_response(referenced: list[str] | None = None) -> LLMResponse:
+    return LLMResponse(
+        text=json.dumps(
+            {"goal": "g", "steps": ["work"], "referenced_skills": referenced or []},
+        ),
+        action=None,
+        usage=None,
+    )
+
+
+def _action_response(tool: str, args: dict[str, Any]) -> LLMResponse:
+    return LLMResponse(text="", action=ToolCall(tool=tool, args=args), usage=None)
+
+
+def _execution_payloads(scripted_llm: ScriptedLLM) -> list[dict[str, Any]]:
+    """Return the parsed user payload of every execution-phase LLM call."""
+    payloads: list[dict[str, Any]] = []
+    for call in scripted_llm.calls:
+        content = call["messages"][1]["content"]
+        try:
+            parsed = json.loads(content)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict) and "activated_skills" in parsed:
+            payloads.append(parsed)
+    return payloads
+
+
+def _actions(events: list[dict[str, Any]], tool: str) -> list[dict[str, Any]]:
+    return [e for e in events if e.get("type") == "action" and e.get("tool") == tool]
+
+
+def test_agent_activate_skill_injects_the_body_and_unlocks_its_files(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+    _build_temp_skill(skills_root, name="demo")
+
+    scripted_llm = ScriptedLLM(
+        responses=[
+            _plan_response(),  # plan references no skills at all
+            _action_response("agent_activate_skill", {"skill": "demo"}),
+            _action_response(
+                "agent_read_skill_file",
+                {"skill": "demo", "path": "references/notes.md"},
+            ),
+            _action_response("agent_done", {"reply": "ok"}),
+        ]
+    )
+
+    events = _run_agent(scripted_llm=scripted_llm, skills_root=skills_root)
+
+    activations = _actions(events, "agent_activate_skill")
+    assert len(activations) == 1
+    assert activations[0]["result"]["exit_code"] == 0
+    assert activations[0]["result"]["files"] == ["references/notes.md"]
+    assert activations[0]["result"]["activated_skills"] == ["demo"]
+
+    payloads = _execution_payloads(scripted_llm)
+    # Turn 1 chose the activation, so the body appears from turn 2 on.
+    assert "demo" not in payloads[0]["activated_skills"]
+    assert "Use this skill in tests." in payloads[1]["activated_skills"]["demo"]["skill_md"]
+    assert payloads[1]["plan"]["referenced_skills"] == ["demo"]
+
+    # A skill activated mid-task passes the agent_read_skill_file gate.
+    reads = _actions(events, "agent_read_skill_file")
+    assert reads[0]["result"]["exit_code"] == 0
+    assert "skill-reference-content" in reads[0]["result"]["stdout"]
+
+
+def test_agent_activate_skill_rejects_an_unknown_name(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+    _build_temp_skill(skills_root, name="demo")
+
+    scripted_llm = ScriptedLLM(
+        responses=[
+            _plan_response(),
+            _action_response("agent_activate_skill", {"skill": "nope"}),
+            _action_response("agent_done", {"reply": "ok"}),
+        ]
+    )
+
+    events = _run_agent(scripted_llm=scripted_llm, skills_root=skills_root)
+
+    activations = _actions(events, "agent_activate_skill")
+    assert activations[0]["result"]["exit_code"] == 1
+    assert "Unknown skill: nope" in activations[0]["result"]["stderr"]
+    # The failed name is not smuggled into the plan or the activated set.
+    payloads = _execution_payloads(scripted_llm)
+    assert payloads[-1]["activated_skills"] == {}
+    assert payloads[-1]["plan"]["referenced_skills"] == []
+
+
+@pytest.mark.parametrize("bad_args", [{}, {"skill": "   "}, {"skill": 7}])
+def test_agent_activate_skill_requires_a_non_empty_string(
+    tmp_path: Path,
+    bad_args: dict[str, Any],
+) -> None:
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+    _build_temp_skill(skills_root, name="demo")
+
+    scripted_llm = ScriptedLLM(
+        responses=[
+            _plan_response(),
+            _action_response("agent_activate_skill", bad_args),
+            _action_response("agent_done", {"reply": "ok"}),
+        ]
+    )
+
+    events = _run_agent(scripted_llm=scripted_llm, skills_root=skills_root)
+
+    activations = _actions(events, "agent_activate_skill")
+    assert activations[0]["result"]["exit_code"] == 1
+    assert "requires args.skill" in activations[0]["result"]["stderr"]
+
+
+def test_agent_activate_skill_twice_is_a_harmless_noop(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+    _build_temp_skill(skills_root, name="demo")
+
+    scripted_llm = ScriptedLLM(
+        responses=[
+            _plan_response(["demo"]),  # already active from the plan
+            _action_response("agent_activate_skill", {"skill": "demo"}),
+            _action_response("agent_done", {"reply": "ok"}),
+        ]
+    )
+
+    events = _run_agent(scripted_llm=scripted_llm, skills_root=skills_root)
+
+    activations = _actions(events, "agent_activate_skill")
+    assert activations[0]["result"]["exit_code"] == 0
+    assert "already activated" in activations[0]["result"]["stdout"]
+    assert activations[0]["result"]["files"] == ["references/notes.md"]
+
+
+def test_agent_activate_skill_enforces_the_max_activated_cap(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+    _build_temp_skill(skills_root, name="demo")
+    _build_temp_skill(skills_root, name="extra")
+
+    scripted_llm = ScriptedLLM(
+        responses=[
+            _plan_response(["demo"]),  # one activated, cap is one
+            _action_response("agent_activate_skill", {"skill": "extra"}),
+            _action_response("agent_done", {"reply": "ok"}),
+        ]
+    )
+
+    events = _run_agent(
+        scripted_llm=scripted_llm,
+        skills_root=skills_root,
+        agent_config={
+            "llm": {"model": "fake/model", "api_key": "fake-key"},
+            "skills": {"directory": str(skills_root), "max_activated": 1},
+        },
+    )
+
+    activations = _actions(events, "agent_activate_skill")
+    assert activations[0]["result"]["exit_code"] == 1
+    assert "the limit is 1" in activations[0]["result"]["stderr"]
+    payloads = _execution_payloads(scripted_llm)
+    assert sorted(payloads[-1]["activated_skills"]) == ["demo"]
+
+
+def test_agent_mid_task_activation_survives_a_replan(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+    _build_temp_skill(skills_root, name="demo")
+
+    scripted_llm = ScriptedLLM(
+        responses=[
+            _plan_response(),  # first plan: no skills
+            _action_response("agent_activate_skill", {"skill": "demo"}),
+            _action_response("agent_replan", {"feedback": "changed my mind"}),
+            _plan_response(),  # replanned: the model forgets to reference demo
+            _action_response("agent_done", {"reply": "ok"}),
+        ]
+    )
+
+    events = _run_agent(scripted_llm=scripted_llm, skills_root=skills_root)
+
+    assert len([e for e in events if e.get("role") == "plan"]) == 2
+    payloads = _execution_payloads(scripted_llm)
+    # The post-replan turn still carries the activated skill, and the fresh plan
+    # names it so nothing downstream (state, another replan) can lose it.
+    assert "Use this skill in tests." in payloads[-1]["activated_skills"]["demo"]["skill_md"]
+    assert payloads[-1]["plan"]["referenced_skills"] == ["demo"]
+    done = events[-1]
+    assert done["state"]["plan"]["referenced_skills"] == ["demo"]
+
+
+def test_agent_list_skills_returns_the_index_and_load_diagnostics(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+    _build_temp_skill(skills_root, name="demo")
+    broken = skills_root / "broken"
+    broken.mkdir()
+    (broken / "SKILL.md").write_text("---\nname: broken\n---\nBody\n", encoding="utf-8")
+
+    scripted_llm = ScriptedLLM(
+        responses=[
+            _plan_response(),
+            _action_response("agent_list_skills", {}),
+            _action_response("agent_done", {"reply": "ok"}),
+        ]
+    )
+
+    events = _run_agent(scripted_llm=scripted_llm, skills_root=skills_root)
+
+    listings = _actions(events, "agent_list_skills")
+    assert listings[0]["result"]["exit_code"] == 0
+    payload = json.loads(listings[0]["result"]["stdout"])
+    assert payload["skills"] == [{"name": "demo", "description": "Demo skill for tests"}]
+    assert payload["activated"] == []
+    assert payload["max_activated"] == agent_module.DEFAULT_MAX_ACTIVATED_SKILLS
+    assert payload["summary"] == "1 skill loaded, 1 skipped: broken (missing_description)."
+    assert payload["diagnostics"][0]["code"] == "missing_description"
+
+
+def test_planning_prompt_carries_the_skill_load_summary(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+    _build_temp_skill(skills_root, name="demo")
+    broken = skills_root / "broken"
+    broken.mkdir()
+    (broken / "SKILL.md").write_text("no frontmatter at all\n", encoding="utf-8")
+
+    host_transport, agent_transport = InProcessTransport.pair()
+    agent = Agent(
+        transport=agent_transport,
+        skills_dir=str(skills_root),
+        llm_runtime=ScriptedLLM(responses=[]),
+    )
+    del host_transport
+
+    prompt = agent.build_planning_prompt(goal="g")[1]["content"]
+
+    assert "Skills status: 1 skill loaded, 1 skipped: broken (invalid_frontmatter)." in prompt
+
+
+def test_execution_action_surface_offers_the_skill_control_tools() -> None:
+    host_transport, agent_transport = InProcessTransport.pair()
+    agent = Agent(
+        transport=agent_transport,
+        skills_dir=str(_skills_root()),
+        llm_runtime=ScriptedLLM(responses=[]),
+    )
+    del host_transport
+
+    payload = json.loads(
+        agent.build_execution_prompt(goal="g", plan={"steps": []}, history=[], activated_skills={})[
+            1
+        ]["content"]
+    )
+    names = {entry["name"] for entry in payload["tool_schemas"]}
+
+    assert {"agent_list_skills", "agent_activate_skill"} <= names

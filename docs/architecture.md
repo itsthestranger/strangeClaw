@@ -215,6 +215,28 @@ uses already-enabled tools. Bundled files are loaded on demand through
 `agent_read_skill_file`; bundled scripts are only inert files until the model
 uses the `shell` tool to run them.
 
+Activation happens at two points, not one. At planning time the model names
+skills in `plan.referenced_skills` and the loop injects each SKILL.md before the
+first execution turn. Mid-execution, the model can call `agent_list_skills` to
+see the whole index again and `agent_activate_skill` to add one for the rest of
+the task — the case where the need for a skill only becomes apparent after a few
+observations, which previously cost a full `agent_replan`. A mid-task activation
+writes into the same activated-skills mapping the loop already passes to the
+model, and is merged back into `plan.referenced_skills`, so a later
+`agent_replan` — which asks the model for a brand-new plan — cannot silently
+drop it. `skills.max_activated` (default 6) bounds the two paths together;
+activating past the cap is an error observation, not a growing context.
+
+Discovery is warn-don't-fail: a skill whose `SKILL.md` is missing required
+frontmatter, is unparseable, is unreadable, or duplicates a name already loaded
+is skipped, and startup continues. Each skip records a coded diagnostic
+(`missing_name`, `missing_description`, `invalid_frontmatter`, `unreadable`,
+`duplicate_name`, plus the load-anyway `name_mismatch` warning) with the
+directory it came from. `Skills.summary_line()` renders those as one line —
+`4 skills loaded, 1 skipped: notion (missing_description).` — which the planning
+prompt carries, `agent_list_skills` returns, and the agent logs, so a broken
+skill is not indistinguishable from an absent one.
+
 ## Subagents
 
 Subagents let the parent agent delegate a separable subtask to a child agent.

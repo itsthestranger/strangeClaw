@@ -177,6 +177,7 @@ skills:
   # {directory: ./skills, max_file_chars: 20000}
   directory: ./skills
   max_file_chars: 20000         # read_file truncation limit (~5k tokens)
+  max_activated: 6              # cap on skills activated per task (plan + mid-task)
 
 firecracker:
   binary: /usr/local/bin/firecracker

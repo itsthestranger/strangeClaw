@@ -326,7 +326,16 @@ def test_yolo_integration_resume_from_saved_state_skips_replanning() -> None:
     tool_names = [entry.get("name") for entry in action_schema if isinstance(entry, dict)]
     assert all(isinstance(name, str) and "." not in name for name in tool_names)
     expected_names = set(Tools({}).list_enabled())
-    expected_names.update({"agent_done", "agent_clarify", "agent_replan", "agent_read_skill_file"})
+    expected_names.update(
+        {
+            "agent_done",
+            "agent_clarify",
+            "agent_replan",
+            "agent_read_skill_file",
+            "agent_list_skills",
+            "agent_activate_skill",
+        }
+    )
     assert set(tool_names) == expected_names
 
 

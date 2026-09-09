@@ -400,6 +400,7 @@ If `skills` is omitted, strangeClaw defaults to:
 skills:
   directory: ./skills
   max_file_chars: 20000
+  max_activated: 6
 ```
 
 Skills are loaded from `skills.directory`. Reference files read through
@@ -407,6 +408,21 @@ Skills are loaded from `skills.directory`. Reference files read through
 characters starting at `offset` (both optional, default `0` and
 `max_file_chars`), and the observation's `has_more`/`total_chars` tell the
 model whether to read another page.
+
+`max_activated` caps how many skills may be activated for one task, counting
+both the plan's `referenced_skills` and any activated mid-task with
+`agent_activate_skill`. Activating past the cap returns an error observation
+instead of growing the execution context without bound; the model keeps working
+with what is already activated, or replans with a smaller set. The default is
+`6`.
+
+A skill whose `SKILL.md` cannot be loaded is skipped rather than fatal, and the
+reason is recorded as a coded diagnostic (`missing_name`,
+`missing_description`, `invalid_frontmatter`, `unreadable`, `duplicate_name`, or
+the load-anyway warning `name_mismatch`). A one-line summary such as
+`4 skills loaded, 1 skipped: notion (missing_description).` appears in the
+planning prompt, in the `agent_list_skills` observation, and in the agent log,
+so a broken skill is distinguishable from an absent one.
 
 ## Subagents
 

@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 from pathlib import Path
 
 import pytest
 
-from agent.skills import Skills, SkillsError
+from agent.skills import SKILL_DIAGNOSTIC_CODES, Skills, SkillsError
 
 
 def _write_skill(
@@ -311,3 +312,150 @@ def test_skills_has_no_execute_api(tmp_path: Path) -> None:
     )
     skills = Skills(str(tmp_path))
     assert not hasattr(skills, "execute")
+
+
+def test_skill_diagnostic_codes_are_the_documented_set() -> None:
+    """The codes are an operator-facing contract; a rename must break a test."""
+    assert SKILL_DIAGNOSTIC_CODES == {
+        "missing_name",
+        "missing_description",
+        "invalid_frontmatter",
+        "unreadable",
+        "duplicate_name",
+        "name_mismatch",
+    }
+
+
+def test_broken_skills_produce_coded_diagnostics_without_failing_startup(tmp_path: Path) -> None:
+    _write_skill(
+        tmp_path,
+        "valid",
+        name="valid",
+        description="Valid description",
+        body="Valid body.",
+    )
+
+    missing_description = tmp_path / "no-description"
+    missing_description.mkdir()
+    (missing_description / "SKILL.md").write_text(
+        "---\nname: no-description\n---\nBody\n",
+        encoding="utf-8",
+    )
+
+    missing_name = tmp_path / "no-name"
+    missing_name.mkdir()
+    (missing_name / "SKILL.md").write_text(
+        "---\ndescription: has no name\n---\nBody\n",
+        encoding="utf-8",
+    )
+
+    bad_yaml = tmp_path / "bad-yaml"
+    bad_yaml.mkdir()
+    (bad_yaml / "SKILL.md").write_text(
+        "---\nname: [unterminated\ndescription: bad\n---\nBody\n",
+        encoding="utf-8",
+    )
+
+    no_frontmatter = tmp_path / "no-frontmatter"
+    no_frontmatter.mkdir()
+    (no_frontmatter / "SKILL.md").write_text("# no frontmatter\n", encoding="utf-8")
+
+    unreadable = tmp_path / "not-utf8"
+    unreadable.mkdir()
+    (unreadable / "SKILL.md").write_bytes(b"---\nname: \xff\xfe\n---\nBody\n")
+
+    not_a_mapping = tmp_path / "yaml-list"
+    not_a_mapping.mkdir()
+    (not_a_mapping / "SKILL.md").write_text("---\n- name: a\n---\nBody\n", encoding="utf-8")
+
+    # A directory with no SKILL.md at all is not a broken skill, so it must not
+    # show up as a diagnostic.
+    (tmp_path / "not-a-skill").mkdir()
+
+    skills = Skills(str(tmp_path))
+
+    assert skills.index() == [{"name": "valid", "description": "Valid description"}]
+    assert {(item.directory, item.code) for item in skills.diagnostics()} == {
+        ("no-description", "missing_description"),
+        ("no-name", "missing_name"),
+        ("bad-yaml", "invalid_frontmatter"),
+        ("no-frontmatter", "invalid_frontmatter"),
+        ("not-utf8", "unreadable"),
+        ("yaml-list", "invalid_frontmatter"),
+    }
+    assert {item.severity for item in skills.diagnostics()} == {"error"}
+    assert all(item.code in SKILL_DIAGNOSTIC_CODES for item in skills.diagnostics())
+    assert all(item.message for item in skills.diagnostics())
+    assert all(item.path.endswith(item.directory) for item in skills.diagnostics())
+
+    summary = skills.summary_line()
+    assert summary.startswith("1 skill loaded, 6 skipped: ")
+    assert "no-description (missing_description)" in summary
+    assert "and 1 more" in summary
+
+
+def test_skills_diagnostics_payload_is_json_safe(tmp_path: Path) -> None:
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "SKILL.md").write_text("---\nname: broken\n---\nBody\n", encoding="utf-8")
+
+    payload = Skills(str(tmp_path)).diagnostics_payload()
+
+    assert json.loads(json.dumps(payload)) == payload
+    assert payload[0]["code"] == "missing_description"
+    assert payload[0]["severity"] == "error"
+    assert payload[0]["directory"] == "broken"
+
+
+def test_duplicate_skill_name_is_skipped_with_a_duplicate_name_diagnostic(tmp_path: Path) -> None:
+    _write_skill(
+        tmp_path,
+        "a-first",
+        name="shared",
+        description="First wins",
+        body="First body.",
+    )
+    _write_skill(
+        tmp_path,
+        "b-second",
+        name="shared",
+        description="Second loses",
+        body="Second body.",
+    )
+
+    skills = Skills(str(tmp_path))
+
+    assert skills.index() == [{"name": "shared", "description": "First wins"}]
+    codes = [(item.directory, item.code, item.severity) for item in skills.diagnostics()]
+    assert ("b-second", "duplicate_name", "error") in codes
+    assert "b-second (duplicate_name)" in skills.summary_line()
+
+
+def test_name_mismatch_is_a_warning_and_the_skill_still_loads(tmp_path: Path) -> None:
+    _write_skill(
+        tmp_path,
+        "alpha-dir",
+        name="alpha",
+        description="Alpha description",
+        body="Alpha body.",
+    )
+
+    skills = Skills(str(tmp_path))
+
+    assert skills.has("alpha")
+    assert [item.code for item in skills.diagnostics()] == ["name_mismatch"]
+    assert skills.diagnostics()[0].severity == "warning"
+    summary = skills.summary_line()
+    assert summary.startswith("1 skill loaded, 0 skipped;")
+    assert "1 warning: alpha-dir (name_mismatch)" in summary
+
+
+def test_summary_line_reports_a_clean_load(tmp_path: Path) -> None:
+    _write_skill(tmp_path, "one", name="one", description="One", body="Body.")
+    _write_skill(tmp_path, "two", name="two", description="Two", body="Body.")
+
+    skills = Skills(str(tmp_path))
+
+    assert skills.summary_line() == "2 skills loaded, 0 skipped."
+    assert skills.diagnostics() == []
+    assert not skills.has("three")

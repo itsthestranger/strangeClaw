@@ -64,6 +64,9 @@ EXECUTION_SYSTEM_PROMPT = (
     "For control decisions, use tool='agent_done', 'agent_clarify', or 'agent_replan'. "
     "For stage-3 skill references, use tool='agent_read_skill_file' "
     "with args.skill and args.path. "
+    "If you discover mid-task that another skill would help, use "
+    "tool='agent_list_skills' to see every installed skill and "
+    "tool='agent_activate_skill' with args.skill to load one for the rest of the task. "
     "For done use args.reply. For clarify use args.question. "
     "For replan you may set args.feedback. "
     "Clarify may also offer args.options (2-6 short tappable choices) and "
@@ -163,7 +166,14 @@ _CONTROL_TOOL_DONE = "agent_done"
 _CONTROL_TOOL_CLARIFY = "agent_clarify"
 _CONTROL_TOOL_REPLAN = "agent_replan"
 _CONTROL_TOOL_READ_SKILL_FILE = "agent_read_skill_file"
+_CONTROL_TOOL_LIST_SKILLS = "agent_list_skills"
+_CONTROL_TOOL_ACTIVATE_SKILL = "agent_activate_skill"
 _CONTROL_TOOL_DECISION_ERROR = "agent_decision_error"
+
+# Default ceiling on how many skills may be activated for one task, counting
+# both the plan's referenced_skills and mid-task activations. Overridable via
+# `skills.max_activated`.
+DEFAULT_MAX_ACTIVATED_SKILLS = 6
 _PROVIDER_SAFE_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 _CONTROL_TOOL_SCHEMAS: list[dict[str, Any]] = [
@@ -235,6 +245,47 @@ _CONTROL_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "max_chars": {"type": "integer"},
             },
             "required": ["skill", "path"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": _CONTROL_TOOL_LIST_SKILLS,
+        "description": (
+            "List every installed skill, including ones the plan did not reference. "
+            "Takes no arguments. The observation carries the skill index "
+            "(name and description per skill), the names currently activated for "
+            "this task, and a one-line status summary naming any skill directory "
+            "that failed to load and why."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": _CONTROL_TOOL_ACTIVATE_SKILL,
+        "description": (
+            "Activate one installed skill for the rest of this task when you discover "
+            "mid-task that you need it, instead of replanning. Its SKILL.md then "
+            "appears in activated_skills on every following turn and its bundled "
+            "files become readable with agent_read_skill_file. The observation "
+            "carries the skill's file manifest and the full activated set; "
+            "activating an already-active skill is a harmless no-op."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "skill": {
+                    "type": "string",
+                    "description": (
+                        "Skill name exactly as listed by agent_list_skills (the "
+                        "SKILL.md frontmatter name, which may differ from its "
+                        "directory name)."
+                    ),
+                },
+            },
+            "required": ["skill"],
             "additionalProperties": False,
         },
     },
@@ -476,6 +527,18 @@ class Agent:
         skills_max_file_chars = _read_skills_max_file_chars(self._agent_config)
         self._skills_dir = skills_dir
         self._skills = Skills(skills_dir, max_file_chars=skills_max_file_chars)
+        self._skills_max_activated = _read_skills_max_activated(self._agent_config)
+        # Names activated mid-task through `agent_activate_skill`. Reset per task
+        # and re-applied after a replan, so a skill the model asked for is not
+        # lost when the plan is regenerated.
+        self._mid_task_activated: list[str] = []
+        skills_summary = self._skills.summary_line()
+        if self._skills.diagnostics():
+            # The only channel an operator has for a broken SKILL.md today; the
+            # same line is surfaced to the model by `agent_list_skills`.
+            LOGGER.warning("skills: %s", skills_summary)
+        else:
+            LOGGER.info("skills: %s", skills_summary)
         self._broker = broker
         self._tools = Tools(self._agent_config or {}, broker=broker, output_dir=output_dir)
         self._subagent_runner = subagent_runner
@@ -581,6 +644,7 @@ class Agent:
         # numbering, so one task never reads or exports another task's logs.
         self._tools.reset_task_state(self._active_session_id or None)
         self._subagent_children_spawned = 0
+        self._mid_task_activated = []
         self._deadline = (
             time.monotonic() + self._task_timeout_seconds
             if self._task_timeout_seconds is not None
@@ -667,11 +731,14 @@ class Agent:
                 plan = outcome["plan"]
                 if outcome.get("replanned"):
                     plan = self._normalize_plan(plan, goal=goal)
+                    # Same dict object, refilled in place: mid-task activations
+                    # are merged back in rather than dropped by the new plan.
                     plan, activated_skills = self._activate_referenced_skills(
                         goal=goal,
                         approval_mode=approval_mode,
                         plan=plan,
                         history=history,
+                        activated=activated_skills,
                     )
                 self._observe(history=history, observation=outcome["observation"])
                 if outcome["done"]:
@@ -836,7 +903,18 @@ class Agent:
         approval_mode: str,
         plan: dict[str, Any],
         history: list[dict[str, Any]],
+        activated: dict[str, dict[str, Any]] | None = None,
     ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
+        """Activate the plan's skills plus anything activated mid-task.
+
+        ``activated`` lets a caller hand in the dict the execution loop is
+        already passing around: it is refilled in place and returned, so the
+        object the loop holds stays the same one ``agent_activate_skill``
+        mutates. Names activated mid-task are merged back in (and written into
+        the plan) so an ``agent_replan`` -- which asks the model for a brand-new
+        plan -- cannot silently drop them.
+        """
+        target: dict[str, dict[str, Any]] = {} if activated is None else activated
         current_plan = plan
         attempts = 0
         while True:
@@ -846,17 +924,13 @@ class Agent:
                     "Failed to produce a valid plan after 3 replan attempts "
                     "due to unknown referenced_skills."
                 )
-            activated: dict[str, dict[str, Any]] = {}
-            refs = current_plan.get("referenced_skills", [])
-            if not isinstance(refs, list):
-                refs = []
+            refs = self._merge_mid_task_refs(current_plan)
+            resolved: dict[str, dict[str, Any]] = {}
             activation_error: str | None = None
             for name in refs:
-                if not isinstance(name, str) or not name.strip():
-                    continue
                 skill_name = name.strip()
                 try:
-                    activated[skill_name] = self._skills.get_doc(skill_name)
+                    resolved[skill_name] = self._skills.get_doc(skill_name)
                 except SkillsError as exc:
                     activation_error = (
                         f"Unknown referenced skill '{skill_name}' in plan: {exc}. "
@@ -864,7 +938,9 @@ class Agent:
                     )
                     break
             if activation_error is None:
-                return current_plan, activated
+                target.clear()
+                target.update(resolved)
+                return current_plan, target
 
             self._send({"type": "message", "role": "status", "content": activation_error})
             current_plan = self._normalize_plan(
@@ -875,6 +951,30 @@ class Agent:
                 ),
                 goal=goal,
             )
+
+    def _merge_mid_task_refs(self, plan: dict[str, Any]) -> list[str]:
+        """Return the plan's skill names with mid-task activations folded in.
+
+        The merged list is written back to ``plan["referenced_skills"]`` so the
+        plan the model sees, and the plan persisted in ``done.state``, name every
+        skill that is actually active. Mid-task names are filtered against the
+        index first: an unknown name here would otherwise trigger the
+        unknown-skill replan loop forever.
+        """
+        raw_refs = plan.get("referenced_skills")
+        refs: list[str] = []
+        if isinstance(raw_refs, list):
+            for name in raw_refs:
+                if not isinstance(name, str) or not name.strip():
+                    continue
+                cleaned = name.strip()
+                if cleaned not in refs:
+                    refs.append(cleaned)
+        for name in self._mid_task_activated:
+            if name not in refs and self._skills.has(name):
+                refs.append(name)
+        plan["referenced_skills"] = refs
+        return refs
 
     def _execution_decision(
         self,
@@ -1212,6 +1312,19 @@ class Agent:
                 "replanned": True,
             }
 
+        if control_tool == _CONTROL_TOOL_LIST_SKILLS:
+            return self._handle_list_skills(
+                current_plan=current_plan,
+                activated_skills=activated_skills,
+            )
+
+        if control_tool == _CONTROL_TOOL_ACTIVATE_SKILL:
+            return self._handle_activate_skill(
+                decision=decision,
+                current_plan=current_plan,
+                activated_skills=activated_skills,
+            )
+
         if control_tool == _CONTROL_TOOL_READ_SKILL_FILE:
             skill_raw = decision.args.get("skill")
             path_raw = decision.args.get("path")
@@ -1295,6 +1408,139 @@ class Agent:
             message="Unsupported control tool.",
         )
         return {"done": False, "plan": current_plan, "observation": error_event}
+
+    def _handle_list_skills(
+        self,
+        *,
+        current_plan: Any,
+        activated_skills: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Stage-1 discovery on demand: the whole skill index, mid-task.
+
+        The status summary rides along so a skill that is missing from the index
+        because its SKILL.md is broken is distinguishable from one that was never
+        installed -- by the model, and through it by the user.
+        """
+        payload = {
+            "skills": self._skills.index(),
+            "activated": sorted(activated_skills),
+            "max_activated": self._skills_max_activated,
+            "summary": self._skills.summary_line(),
+            "diagnostics": self._skills.diagnostics_payload(),
+        }
+        action_event = {
+            "type": "action",
+            "tool": _CONTROL_TOOL_LIST_SKILLS,
+            "args": {},
+            "result": asdict(
+                ToolResult(
+                    exit_code=0,
+                    stdout=json.dumps(payload, ensure_ascii=True, indent=2),
+                    stderr="",
+                )
+            ),
+        }
+        self._send(action_event)
+        return {"done": False, "plan": current_plan, "observation": action_event}
+
+    def _handle_activate_skill(
+        self,
+        *,
+        decision: ToolCall,
+        current_plan: Any,
+        activated_skills: dict[str, dict[str, Any]],
+    ) -> dict[str, Any]:
+        """Stage-2 activation on demand, without regenerating the plan.
+
+        ``activated_skills`` is the very dict the execution loop passes to
+        ``build_execution_prompt``, so writing into it here is what puts the
+        SKILL.md in front of the model from the next turn on. The name is also
+        recorded on the agent so a later ``agent_replan`` keeps it (see
+        ``_merge_mid_task_refs``).
+        """
+        skill_raw = decision.args.get("skill")
+        if not isinstance(skill_raw, str) or not skill_raw.strip():
+            error_event = self._emit_control_action_error(
+                tool=_CONTROL_TOOL_ACTIVATE_SKILL,
+                args=decision.args,
+                message="agent_activate_skill requires args.skill as a non-empty string.",
+            )
+            return {"done": False, "plan": current_plan, "observation": error_event}
+        skill_name = skill_raw.strip()
+
+        if skill_name in activated_skills:
+            return self._emit_activate_skill_action(
+                skill_name=skill_name,
+                files=list(activated_skills[skill_name].get("files", [])),
+                activated_skills=activated_skills,
+                current_plan=current_plan,
+                message=f"Skill '{skill_name}' is already activated; nothing changed.",
+            )
+
+        if len(activated_skills) >= self._skills_max_activated:
+            error_event = self._emit_control_action_error(
+                tool=_CONTROL_TOOL_ACTIVATE_SKILL,
+                args={"skill": skill_name},
+                message=(
+                    f"Skill activation denied: {len(activated_skills)} skills are already "
+                    f"activated and the limit is {self._skills_max_activated} "
+                    "(skills.max_activated). Work with the activated skills, or replan "
+                    "with a smaller set."
+                ),
+            )
+            return {"done": False, "plan": current_plan, "observation": error_event}
+
+        try:
+            document = self._skills.get_doc(skill_name)
+        except SkillsError as exc:
+            error_event = self._emit_control_action_error(
+                tool=_CONTROL_TOOL_ACTIVATE_SKILL,
+                args={"skill": skill_name},
+                message=f"Skill activation failed: {exc}",
+            )
+            return {"done": False, "plan": current_plan, "observation": error_event}
+
+        activated_skills[skill_name] = document
+        if skill_name not in self._mid_task_activated:
+            self._mid_task_activated.append(skill_name)
+        if isinstance(current_plan, dict):
+            self._merge_mid_task_refs(current_plan)
+        files = list(document.get("files", []))
+        manifest = ", ".join(files) if files else "(none)"
+        return self._emit_activate_skill_action(
+            skill_name=skill_name,
+            files=files,
+            activated_skills=activated_skills,
+            current_plan=current_plan,
+            message=(
+                f"Activated skill '{skill_name}'. Its SKILL.md is in activated_skills "
+                f"from the next turn on. Bundled files readable with "
+                f"agent_read_skill_file: {manifest}"
+            ),
+        )
+
+    def _emit_activate_skill_action(
+        self,
+        *,
+        skill_name: str,
+        files: list[str],
+        activated_skills: dict[str, dict[str, Any]],
+        current_plan: Any,
+        message: str,
+    ) -> dict[str, Any]:
+        action_event = {
+            "type": "action",
+            "tool": _CONTROL_TOOL_ACTIVATE_SKILL,
+            "args": {"skill": skill_name},
+            "result": {
+                **asdict(ToolResult(exit_code=0, stdout=message, stderr="")),
+                "skill": skill_name,
+                "files": files,
+                "activated_skills": sorted(activated_skills),
+            },
+        }
+        self._send(action_event)
+        return {"done": False, "plan": current_plan, "observation": action_event}
 
     def _execute_tool(self, decision: ToolCall) -> ToolResult:
         return self._tools.execute(decision)
@@ -1717,6 +1963,10 @@ class Agent:
             "",
             "Available skills:",
             json.dumps(self._skills.index(), ensure_ascii=True, indent=2),
+            # Coded discovery result, so a skill that is absent from the index
+            # because its SKILL.md is broken can be told apart from one that was
+            # never installed -- and reported to the user.
+            f"Skills status: {self._skills.summary_line()}",
             "",
             "Return JSON with keys: goal (string), steps (array of strings), "
             "referenced_skills (array of skill names, may be empty).",
@@ -1886,6 +2136,29 @@ def _read_skills_max_file_chars(agent_config: dict[str, Any] | None) -> int:
         return 20000
     if value <= 0:
         return 20000
+    return value
+
+
+def _read_skills_max_activated(agent_config: dict[str, Any] | None) -> int:
+    """Read ``skills.max_activated``, falling back to the default.
+
+    Fails soft like every other guest-side config read: a missing, non-numeric,
+    or non-positive value keeps the default rather than refusing to start.
+    """
+    if not isinstance(agent_config, dict):
+        return DEFAULT_MAX_ACTIVATED_SKILLS
+    skills_cfg = agent_config.get("skills")
+    if not isinstance(skills_cfg, dict):
+        return DEFAULT_MAX_ACTIVATED_SKILLS
+    raw = skills_cfg.get("max_activated", DEFAULT_MAX_ACTIVATED_SKILLS)
+    if isinstance(raw, bool):
+        return DEFAULT_MAX_ACTIVATED_SKILLS
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_MAX_ACTIVATED_SKILLS
+    if value <= 0:
+        return DEFAULT_MAX_ACTIVATED_SKILLS
     return value
 
 
