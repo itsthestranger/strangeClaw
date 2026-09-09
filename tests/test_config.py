@@ -12,6 +12,12 @@ import yaml
 
 import config as config_module
 from agent.agent import _read_host_service_max_frame_bytes
+from agent.files import (
+    DEFAULT_MAX_LIST_ENTRIES,
+    DEFAULT_MAX_READ_CHARS,
+    DEFAULT_MAX_WRITE_BYTES,
+    MAX_READ_CHARS_CEILING,
+)
 from agent.tools import DEFAULT_SHELL_ENV_DENYLIST
 from config import ConfigError, default_host_timezone, load_config
 from sandbox.fire import _max_frame_bytes, _sanitize_agent_config_for_mmds
@@ -924,3 +930,180 @@ def test_fire_sanitizer_forwards_skills_max_activated_to_the_guest(tmp_path: Pat
     loaded = load_config(config_path)
 
     assert _sanitize_agent_config_for_mmds(loaded)["skills"]["max_activated"] == 4
+
+
+# --- files -----------------------------------------------------------------
+
+
+def test_load_config_fills_files_defaults_without_inventing_roots(tmp_path: Path) -> None:
+    """An absent `files` section becomes the caps; `allowed_roots` stays absent.
+
+    The roots default per mode inside the runtime (fixed mount points in Fire, a
+    workspace plus the session outputs directory in Yolo), and only the runtime
+    knows the session's outputs directory — so materializing a root list here
+    would freeze the wrong answer.
+    """
+    config = _base_config(api_key="plain-key")
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    loaded = load_config(config_path)
+
+    assert loaded["files"] == {
+        "max_read_chars": DEFAULT_MAX_READ_CHARS,
+        "max_write_bytes": DEFAULT_MAX_WRITE_BYTES,
+        "max_list_entries": DEFAULT_MAX_LIST_ENTRIES,
+    }
+
+
+def test_load_config_accepts_a_full_files_section(tmp_path: Path) -> None:
+    config = _base_config(api_key="plain-key")
+    config["mode"] = "fire"
+    config["files"] = {
+        "allowed_roots": ["/workspace", "/output/"],
+        "max_read_chars": 1000,
+        "max_write_bytes": 2048,
+        "max_list_entries": 25,
+    }
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    loaded = load_config(config_path)
+
+    assert loaded["files"] == {
+        "allowed_roots": ["/workspace", "/output"],
+        "max_read_chars": 1000,
+        "max_write_bytes": 2048,
+        "max_list_entries": 25,
+    }
+
+
+def test_load_config_rejects_non_mapping_files_section(tmp_path: Path) -> None:
+    config = _base_config(api_key="plain-key")
+    config["files"] = ["/workspace"]
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    with pytest.raises(ConfigError, match="Config field files must be a mapping"):
+        load_config(config_path)
+
+
+def test_load_config_rejects_an_unknown_files_key(tmp_path: Path) -> None:
+    config = _base_config(api_key="plain-key")
+    config["files"] = {"allowed_root": ["/workspace"]}
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    with pytest.raises(ConfigError, match=r"Unknown config field\(s\) under files: allowed_root"):
+        load_config(config_path)
+
+
+def test_load_config_rejects_more_than_sixteen_roots(tmp_path: Path) -> None:
+    config = _base_config(api_key="plain-key")
+    config["mode"] = "fire"
+    config["files"] = {"allowed_roots": [f"/r{index}" for index in range(17)]}
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    with pytest.raises(ConfigError, match="at most 16 roots"):
+        load_config(config_path)
+
+
+@pytest.mark.parametrize("root", ["~", "~/work", "~other/work"])
+def test_load_config_refuses_a_tilde_root_in_fire_mode(tmp_path: Path, root: str) -> None:
+    """Fire roots are guest paths, so a host-only spelling must not reach MMDS."""
+    config = _base_config(api_key="plain-key")
+    config["mode"] = "fire"
+    config["files"] = {"allowed_roots": [root]}
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    with pytest.raises(ConfigError, match="must not start with '~' in Fire mode"):
+        load_config(config_path)
+
+
+def test_load_config_refuses_a_relative_root_in_fire_mode(tmp_path: Path) -> None:
+    config = _base_config(api_key="plain-key")
+    config["mode"] = "fire"
+    config["files"] = {"allowed_roots": ["./work"]}
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    with pytest.raises(ConfigError, match="must be absolute POSIX paths"):
+        load_config(config_path)
+
+
+def test_load_config_refuses_a_traversal_root_in_either_mode(tmp_path: Path) -> None:
+    config = _base_config(api_key="plain-key")
+    config["files"] = {"allowed_roots": ["/srv/../etc"]}
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    with pytest.raises(ConfigError, match="must not contain '\\.\\.'"):
+        load_config(config_path)
+
+
+def test_load_config_expands_tilde_and_relative_roots_in_yolo_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Yolo roots name host directories, so the host resolves both spellings."""
+    home = tmp_path / "home"
+    (home / "notes").mkdir(parents=True)
+    cwd = tmp_path / "cwd"
+    (cwd / "work").mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.chdir(cwd)
+
+    config = _base_config(api_key="plain-key")
+    config["mode"] = "yolo"
+    config["files"] = {"allowed_roots": ["~/notes", "./work"]}
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    loaded = load_config(config_path)
+
+    assert loaded["files"]["allowed_roots"] == [
+        str((home / "notes").resolve()),
+        str((cwd / "work").resolve()),
+    ]
+    assert all(root.startswith("/") for root in loaded["files"]["allowed_roots"])
+    assert not any("~" in root for root in loaded["files"]["allowed_roots"])
+
+
+def test_load_config_refuses_a_bare_tilde_root_that_is_the_filesystem_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`~` expanding to `/` is refused; a root allowlist of everything is not one."""
+    monkeypatch.setenv("HOME", "/")
+    config = _base_config(api_key="plain-key")
+    config["mode"] = "yolo"
+    config["files"] = {"allowed_roots": ["~"]}
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    with pytest.raises(ConfigError, match="resolves to the filesystem root"):
+        load_config(config_path)
+
+
+@pytest.mark.parametrize("key", ["max_read_chars", "max_write_bytes", "max_list_entries"])
+@pytest.mark.parametrize("value", [0, -1, True, "many", None])
+def test_load_config_rejects_invalid_files_caps(tmp_path: Path, key: str, value: Any) -> None:
+    config = _base_config(api_key="plain-key")
+    config["files"] = {key: value}
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    with pytest.raises(ConfigError, match=rf"files\.{key}"):
+        load_config(config_path)
+
+
+def test_load_config_rejects_a_read_budget_above_the_ceiling(tmp_path: Path) -> None:
+    config = _base_config(api_key="plain-key")
+    config["files"] = {"max_read_chars": MAX_READ_CHARS_CEILING + 1}
+    config_path = tmp_path / "config.yaml"
+    _write_config(config_path, config)
+
+    with pytest.raises(
+        ConfigError, match=f"files.max_read_chars must be at most {MAX_READ_CHARS_CEILING}"
+    ):
+        load_config(config_path)

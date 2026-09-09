@@ -160,6 +160,19 @@ def test_invalid_files_config_disables_the_file_tools_without_widening(root: Pat
     del root
 
 
+def test_a_tilde_root_disables_the_file_tools_rather_than_being_taken_literally() -> None:
+    """`~` is expanded at config load; one that reaches the runtime is refused.
+
+    Treating it as a directory named `~` would leave the tools enabled with an
+    allowlist pointing at a directory the operator never meant, so the runtime
+    drops them instead.
+    """
+    tools = Tools(config={"mode": "yolo", "files": {"allowed_roots": ["~/work"]}})
+
+    assert tools.files_config is None
+    assert set(tools.list_enabled()).isdisjoint(FILE_TOOL_NAMES)
+
+
 # --- file_read ---
 
 

@@ -23,14 +23,18 @@ from agent.files import (
     FilesConfig,
     FilesConfigError,
     PathPolicyError,
-    _shown,
     is_probably_binary,
     read_chunk,
+    shown_path,
 )
 from agent.llm_types import ToolCall
 from agent.truncate import truncate_head_tail
 
 LOGGER = logging.getLogger(__name__)
+
+# Local alias: every path a tool echoes back goes through the same renderer, and
+# the call sites read better short.
+_shown = shown_path
 
 _DEFAULT_SHELL_TIMEOUT_SECONDS = 60.0
 _HTTP_REQUEST_ALLOWED_METHODS = {"GET", "POST", "PUT", "DELETE", "PATCH"}

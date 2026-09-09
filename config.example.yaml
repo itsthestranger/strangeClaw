@@ -79,6 +79,28 @@ shell:
   # argument, up to a hard ceiling of 100000.
   max_output_chars: 8000
 
+files:
+  # Root allowlist for file_read, list_dir, file_write and file_edit. Every path
+  # the model names is resolved and refused unless it lands inside one of these.
+  # Commented out because the defaults depend on the mode: in Fire the fixed
+  # guest mount points /output, /workspace and /tmp/strangeclaw-work; in Yolo a
+  # `workspace` directory under the process cwd plus this session's outputs
+  # directory (~/.strangeclaw/sessions/<id>/outputs), which is always a root.
+  #
+  # In Yolo, `~` and paths relative to the cwd are expanded on the host at config
+  # load, so nothing downstream ever sees a tilde. In Fire the roots are paths
+  # inside the microVM, so both spellings are refused. At most 16 roots.
+  # allowed_roots: ["~/projects/notes", "./workspace"]
+
+  # Characters one file_read call returns by default. A call may raise or lower
+  # it with the `max_chars` argument, up to a hard ceiling of 200000.
+  max_read_chars: 20000
+  # Largest single file_write payload, in bytes. Anything bigger is a build
+  # artefact or a dataset and belongs in the sandbox via shell.
+  max_write_bytes: 1048576
+  # Entries one list_dir call may return before it reports truncation.
+  max_list_entries: 500
+
 web_search:
   # Quick-start: Brave API endpoint.
   # Self-hosted recommendation: set endpoint to SearXNG and format to "searxng".

@@ -34,7 +34,11 @@ Policy decisions worth stating outright:
   agent's cwd is not necessarily a root — so it is refused rather than guessed at.
 * **No ``~`` expansion, ever.** In Yolo the home directory is exactly what the
   root allowlist exists to keep out, so a leading ``~`` is refused outright
-  rather than passed through as a literal directory name.
+  rather than passed through as a literal directory name. The *operator* may
+  write ``~`` in a Yolo ``files.allowed_roots`` entry, but that is expanded on the
+  host at config load (:func:`parse_allowed_roots` with ``expand_host_paths``),
+  so by the time any runtime — and in Fire, any guest — sees a root, it is an
+  absolute path with no tilde left in it.
 * **No unicode normalisation.** On Linux, ``café`` in NFC and in NFD are two
   different filenames. Normalising either side of the containment check would
   make the policy answer for a path the caller did not name, so both sides are
@@ -254,7 +258,7 @@ class PathPolicy:
         except OSError:
             return PathPolicyError(
                 "unresolvable",
-                f"Path could not be resolved: {_shown(user_path)}",
+                f"Path could not be resolved: {shown_path(user_path)}",
             )
 
         if not self._contains(resolved):
@@ -267,7 +271,7 @@ class PathPolicy:
             except OSError:
                 return PathPolicyError(
                     "unresolvable",
-                    f"Path could not be resolved: {_shown(user_path)}",
+                    f"Path could not be resolved: {shown_path(user_path)}",
                 )
             if not self._contains(resolved_parent):
                 return _outside(user_path)
@@ -278,7 +282,7 @@ class PathPolicy:
         if must_exist and not os.path.exists(resolved):
             return PathPolicyError(
                 "not_found",
-                f"Path does not exist: {_shown(user_path)}",
+                f"Path does not exist: {shown_path(user_path)}",
             )
 
         return resolved
@@ -319,7 +323,7 @@ class PathPolicy:
             except OSError:
                 return PathPolicyError(
                     "unresolvable",
-                    f"Path could not be resolved: {_shown(str(lexical))}",
+                    f"Path could not be resolved: {shown_path(str(lexical))}",
                 )
             target = Path(os.path.normpath(os.path.join(os.path.dirname(str(prefix)), raw_target)))
             if not any(
@@ -328,7 +332,7 @@ class PathPolicy:
                 return PathPolicyError(
                     "symlink_escape",
                     "Path crosses a symlink that points outside the allowed roots: "
-                    f"{_shown(str(lexical))}",
+                    f"{shown_path(str(lexical))}",
                 )
         return None
 
@@ -397,7 +401,15 @@ class FilesConfig:
             raise FilesConfigError(f"Unknown files config field(s): {', '.join(unknown)}")
 
         if "allowed_roots" in section:
-            roots = _parse_allowed_roots(section["allowed_roots"])
+            # The roots reaching this point are already absolute: in Yolo the host
+            # expanded `~` and relative entries at config load, and in Fire both
+            # forms were refused there. Parsing them again here is the fail-closed
+            # half of that — a runtime handed a config from anywhere else still
+            # gets the strict rules rather than a tilde it would treat as a
+            # literal directory name.
+            roots = parse_allowed_roots(section["allowed_roots"])
+            if mode == "yolo":
+                roots = _with_session_outputs_root(roots, session_outputs_dir)
         elif mode == "fire":
             roots = tuple(Path(root) for root in FIRE_DEFAULT_ROOTS)
         else:
@@ -496,17 +508,18 @@ def _lexical_path(user_path: str) -> Path | PathPolicyError:
     if pure.parts and pure.parts[0].startswith("~"):
         return PathPolicyError(
             "home_expansion",
-            f"Path must not start with '~'; home expansion is not performed: {_shown(user_path)}",
+            "Path must not start with '~'; home expansion is not performed: "
+            f"{shown_path(user_path)}",
         )
     if ".." in pure.parts:
         return PathPolicyError(
             "traversal",
-            f"Path must not contain '..' segments: {_shown(user_path)}",
+            f"Path must not contain '..' segments: {shown_path(user_path)}",
         )
     if not pure.is_absolute():
         return PathPolicyError(
             "not_absolute",
-            f"Path must be absolute: {_shown(user_path)}",
+            f"Path must be absolute: {shown_path(user_path)}",
         )
     return Path(pure)
 
@@ -514,11 +527,11 @@ def _lexical_path(user_path: str) -> Path | PathPolicyError:
 def _outside(user_path: str) -> PathPolicyError:
     return PathPolicyError(
         "outside_roots",
-        f"Path is outside the allowed roots: {_shown(user_path)}",
+        f"Path is outside the allowed roots: {shown_path(user_path)}",
     )
 
 
-def _shown(user_path: str, limit: int = 120) -> str:
+def shown_path(user_path: str, limit: int = 120) -> str:
     """Render a user-supplied path for an error message.
 
     Non-printable characters become ``?`` and the string is length-capped: the
@@ -530,7 +543,30 @@ def _shown(user_path: str, limit: int = 120) -> str:
     return repr(cleaned)
 
 
-def _parse_allowed_roots(value: Any) -> tuple[Path, ...]:
+def parse_allowed_roots(
+    value: Any,
+    *,
+    expand_host_paths: bool = False,
+    base_dir: Path | None = None,
+) -> tuple[Path, ...]:
+    """Validate a configured ``files.allowed_roots`` value into absolute paths.
+
+    The rules every caller shares: a non-empty list of at most
+    :data:`MAX_ALLOWED_ROOTS` non-empty strings, no NUL byte, no ``..`` segment.
+
+    ``expand_host_paths`` is the one difference between the two callers, and it is
+    a *mode* difference. In Yolo the roots name directories on the machine the
+    operator is sitting at, so ``~``/``~user`` and a path relative to the process
+    cwd are conveniences the host can resolve unambiguously — and does, here, once
+    at config load, so nothing downstream ever sees a tilde. In Fire the roots
+    name mount points *inside the microVM*: ``~`` and a relative path have no
+    meaning there, and expanding them host-side would write a host directory name
+    into the guest's payload. So with ``expand_host_paths`` false both forms are
+    refused outright.
+
+    ``base_dir`` is the base for relative entries (default: the process cwd) and
+    is only consulted when ``expand_host_paths`` is true.
+    """
     if not isinstance(value, list | tuple) or isinstance(value, str):
         raise FilesConfigError("Config field files.allowed_roots must be a list of strings.")
     entries = list(value)
@@ -550,17 +586,83 @@ def _parse_allowed_roots(value: Any) -> tuple[Path, ...]:
             )
         if "\x00" in entry:
             raise FilesConfigError("Config field files.allowed_roots entries must not contain NUL.")
-        pure = PurePosixPath(entry.strip())
-        if not pure.is_absolute():
-            raise FilesConfigError(
-                f"Config field files.allowed_roots entries must be absolute POSIX paths: {entry!r}"
-            )
+        text = entry.strip()
+        pure = PurePosixPath(text)
         if ".." in pure.parts:
             raise FilesConfigError(
                 f"Config field files.allowed_roots entries must not contain '..': {entry!r}"
             )
+        if expand_host_paths:
+            roots.append(_expand_host_root(text, base_dir))
+            continue
+        if pure.parts and pure.parts[0].startswith("~"):
+            raise FilesConfigError(
+                "Config field files.allowed_roots entries must not start with '~' in Fire mode: "
+                f"{entry!r} — Fire roots are guest paths, and home expansion is host-only."
+            )
+        if not pure.is_absolute():
+            raise FilesConfigError(
+                f"Config field files.allowed_roots entries must be absolute POSIX paths: {entry!r}"
+            )
         roots.append(Path(pure))
     return tuple(roots)
+
+
+def _expand_host_root(text: str, base_dir: Path | None) -> Path:
+    """Resolve one operator-written Yolo root against the host filesystem."""
+    try:
+        expanded = Path(text).expanduser()
+    except RuntimeError as exc:
+        # No home to expand against: `$HOME` unset, or `~user` naming a user this
+        # host has no password-database entry for.
+        raise FilesConfigError(
+            f"Config field files.allowed_roots entry {text!r} uses '~' but the "
+            f"home directory cannot be determined ({exc})."
+        ) from exc
+    if expanded.parts and expanded.parts[0].startswith("~"):
+        # Defensive: `os.path.expanduser` returns the string unchanged when it
+        # cannot resolve the user, and only `Path.expanduser` promises to raise.
+        # An unexpanded tilde must never survive as a literal directory name.
+        raise FilesConfigError(
+            f"Config field files.allowed_roots entry {text!r} names a home directory "
+            "this host cannot resolve."
+        )
+    if not expanded.is_absolute():
+        base = Path(base_dir) if base_dir is not None else Path.cwd()
+        expanded = base / expanded
+    resolved = expanded.resolve(strict=False)
+    if resolved == Path(resolved.root):
+        raise FilesConfigError(
+            f"Config field files.allowed_roots entry {text!r} resolves to the filesystem root."
+        )
+    return resolved
+
+
+def _with_session_outputs_root(
+    roots: tuple[Path, ...],
+    session_outputs_dir: Path | None,
+) -> tuple[Path, ...]:
+    """Append the session outputs directory to an operator-configured Yolo list.
+
+    The agent is *told*, in every prompt, to leave the user's files in its output
+    directory, and the adapter exports exactly what it finds there. A root
+    allowlist that excludes that directory would therefore refuse the one write
+    the run exists to produce, so the runtime adds its own outputs directory
+    rather than making every operator remember to. It is appended only when no
+    configured root already contains it, and never replaces anything.
+    """
+    if session_outputs_dir is None:
+        return roots
+    outputs = Path(session_outputs_dir).resolve(strict=False)
+    if any(_is_within(root, outputs) for root in roots):
+        return roots
+    if len(roots) >= MAX_ALLOWED_ROOTS:
+        raise FilesConfigError(
+            f"Config field files.allowed_roots has {len(roots)} roots and Yolo mode adds the "
+            f"session outputs directory, which exceeds the {MAX_ALLOWED_ROOTS}-root limit. "
+            "List at most one fewer root, or include the outputs directory in one of them."
+        )
+    return (*roots, outputs)
 
 
 def _yolo_default_roots(

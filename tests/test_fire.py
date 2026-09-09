@@ -15,7 +15,13 @@ import pytest
 import responses
 
 from agent.agent import _read_host_service_max_frame_bytes
-from agent.files import FIRE_DEFAULT_ROOTS
+from agent.files import (
+    DEFAULT_MAX_LIST_ENTRIES,
+    DEFAULT_MAX_READ_CHARS,
+    DEFAULT_MAX_WRITE_BYTES,
+    FIRE_DEFAULT_ROOTS,
+    MAX_READ_CHARS_CEILING,
+)
 from agent.protocol import decode_event, encode_event
 from agent.tools import CAPABILITY_TOOL_NAMES, FILE_TOOL_NAMES, Tools
 from agent.transport import DEFAULT_MAX_FRAME_BYTES, derive_max_frame_bytes
@@ -3036,6 +3042,119 @@ def test_guest_tools_honour_the_toggles_that_crossed_via_mmds() -> None:
     files = guest_tools.files_config
     assert files is not None
     assert [str(root) for root in files.allowed_roots] == list(FIRE_DEFAULT_ROOTS)
+
+
+def test_guest_tools_build_the_roots_that_crossed_via_mmds() -> None:
+    """Round trip: a configured `files` section reaches the guest's `PathPolicy`.
+
+    The roots are guest paths, so the strings the host validated are the strings
+    the guest builds its allowlist from — no expansion, no substitution.
+    """
+    agent_config = _agent_config(
+        model="openai/gpt-4.1-mini",
+        api_key="sk-host",
+        max_tokens=1024,
+        temperature=0.2,
+    )
+    agent_config["files"] = {
+        "allowed_roots": ["/workspace", "/srv/data"],
+        "max_read_chars": 1234,
+        "max_write_bytes": 4096,
+        "max_list_entries": 7,
+    }
+
+    sanitized = _sanitize_agent_config_for_mmds(agent_config)
+
+    assert sanitized["files"] == {
+        "allowed_roots": ["/workspace", "/srv/data"],
+        "max_read_chars": 1234,
+        "max_write_bytes": 4096,
+        "max_list_entries": 7,
+    }
+    # Strings only: the payload has to survive a JSON round trip through MMDS.
+    assert json.loads(json.dumps(sanitized))["files"] == sanitized["files"]
+
+    guest_tools = Tools(config=dict(sanitized))
+    files = guest_tools.files_config
+    assert files is not None
+    assert [str(root) for root in files.allowed_roots] == ["/workspace", "/srv/data"]
+    assert files.max_read_chars == 1234
+    assert files.max_write_bytes == 4096
+    assert files.max_list_entries == 7
+
+
+def test_mmds_files_block_carries_the_caps_when_no_roots_are_configured() -> None:
+    agent_config = _agent_config(
+        model="openai/gpt-4.1-mini",
+        api_key="sk-host",
+        max_tokens=1024,
+        temperature=0.2,
+    )
+
+    sanitized = _sanitize_agent_config_for_mmds(agent_config)
+
+    assert sanitized["files"] == {
+        "max_read_chars": DEFAULT_MAX_READ_CHARS,
+        "max_write_bytes": DEFAULT_MAX_WRITE_BYTES,
+        "max_list_entries": DEFAULT_MAX_LIST_ENTRIES,
+    }
+
+
+@pytest.mark.parametrize("root", ["~", "~/work", "./work", "/srv/../etc", ""])
+def test_mmds_sanitizer_refuses_a_host_only_root_spelling(root: str) -> None:
+    """A tilde or relative root would put a host path into the guest payload."""
+    agent_config = _agent_config(
+        model="openai/gpt-4.1-mini",
+        api_key="sk-host",
+        max_tokens=1024,
+        temperature=0.2,
+    )
+    agent_config["files"] = {"allowed_roots": [root]}
+
+    with pytest.raises(FirecrackerConfigError, match="config.files.allowed_roots is invalid"):
+        _sanitize_agent_config_for_mmds(agent_config)
+
+
+def test_mmds_sanitizer_never_forwards_a_tilde_root(tmp_path: Path) -> None:
+    """End to end: a Yolo-style `~` root cannot reach MMDS even via load_config.
+
+    `load_config` expands it host-side only for Yolo; the same config read as Fire
+    is refused outright, so no MMDS payload can carry a tilde either way.
+    """
+    home = tmp_path / "home"
+    (home / "notes").mkdir(parents=True)
+    config = {
+        "mode": "fire",
+        "files": {"allowed_roots": ["~/notes"]},
+    }
+
+    with pytest.raises(FirecrackerConfigError, match="config.files.allowed_roots is invalid"):
+        _sanitize_agent_config_for_mmds(config)
+
+
+@pytest.mark.parametrize(
+    ("caps", "expected"),
+    (
+        ({"max_read_chars": 0}, DEFAULT_MAX_READ_CHARS),
+        ({"max_read_chars": True}, DEFAULT_MAX_READ_CHARS),
+        ({"max_read_chars": "4000"}, DEFAULT_MAX_READ_CHARS),
+        ({"max_read_chars": MAX_READ_CHARS_CEILING + 1}, MAX_READ_CHARS_CEILING),
+    ),
+)
+def test_mmds_files_caps_fall_back_to_documented_values(
+    caps: dict[str, object], expected: int
+) -> None:
+    agent_config = _agent_config(
+        model="openai/gpt-4.1-mini",
+        api_key="sk-host",
+        max_tokens=1024,
+        temperature=0.2,
+    )
+    agent_config["files"] = caps
+
+    sanitized = _sanitize_agent_config_for_mmds(agent_config)
+
+    assert sanitized["files"]["max_read_chars"] == expected
 
 
 def test_mmds_sanitizer_defaults_file_tools_on_when_tools_is_absent() -> None:

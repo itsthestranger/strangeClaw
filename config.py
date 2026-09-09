@@ -11,6 +11,14 @@ from typing import Any, cast
 
 import yaml
 
+from agent.files import (
+    DEFAULT_MAX_LIST_ENTRIES,
+    DEFAULT_MAX_READ_CHARS,
+    DEFAULT_MAX_WRITE_BYTES,
+    MAX_READ_CHARS_CEILING,
+    FilesConfigError,
+    parse_allowed_roots,
+)
 from agent.tools import (
     DEFAULT_SHELL_ENV_DENYLIST,
     DEFAULT_SHELL_MAX_OUTPUT_CHARS,
@@ -143,6 +151,7 @@ def _validate_optional_fields(config: dict[str, Any]) -> None:
     _validate_subagents_optional_fields(config)
     _validate_tools_optional_fields(config)
     _validate_shell_optional_fields(config)
+    _validate_files_optional_fields(config)
     _validate_web_search_optional_fields(config)
     _validate_web_fetch_optional_fields(config)
     _validate_skills_optional_fields(config)
@@ -386,6 +395,69 @@ def _normalize_shell_max_output_chars(
     if max_output_chars <= 0:
         raise ConfigError("Config field shell.max_output_chars must be greater than zero.")
     shell_section["max_output_chars"] = max_output_chars
+
+
+_FILES_KEYS = ("allowed_roots", "max_read_chars", "max_write_bytes", "max_list_entries")
+
+
+def _validate_files_optional_fields(config: dict[str, Any]) -> None:
+    """Normalize the `files` section: the root allowlist and the three caps.
+
+    The whole section is optional, and an absent `allowed_roots` stays absent so
+    the runtime applies the defaults for the mode it is in (fixed guest mount
+    points in Fire, a workspace under the cwd plus the session outputs directory
+    in Yolo). What is present is validated here and *fatal* when wrong: a typo in
+    a root must stop startup rather than silently widen or narrow what the agent
+    may touch.
+
+    Where `~` and relative roots are accepted is a mode question. In Yolo the
+    roots name host directories, so `~`, `~user` and paths relative to the
+    process cwd are expanded and resolved **here, on the host**, and the section
+    is rewritten with the absolute results — nothing downstream, and no agent
+    prompt, ever sees a tilde. In Fire the roots name mount points inside the
+    microVM, where neither form means anything and expanding one would leak a host
+    directory name into the guest, so both are refused with a message saying so.
+    An unknown or missing `mode` is treated as Fire, matching the runtime's own
+    fallback: the conservative reading is the safe one.
+    """
+    section = config.get("files")
+    if section is None:
+        section = {}
+        config["files"] = section
+    if not isinstance(section, dict):
+        raise ConfigError("Config field files must be a mapping.")
+
+    unknown = sorted(str(key) for key in section if key not in _FILES_KEYS)
+    if unknown:
+        raise ConfigError(
+            f"Unknown config field(s) under files: {', '.join(unknown)}. "
+            f"Supported fields: {', '.join(_FILES_KEYS)}."
+        )
+
+    if "allowed_roots" in section:
+        try:
+            roots = parse_allowed_roots(
+                section["allowed_roots"],
+                expand_host_paths=config.get("mode") == "yolo",
+            )
+        except FilesConfigError as exc:
+            raise ConfigError(str(exc)) from exc
+        section["allowed_roots"] = [str(root) for root in roots]
+
+    max_read_chars = _require_positive_int(
+        section.get("max_read_chars", DEFAULT_MAX_READ_CHARS), "files.max_read_chars"
+    )
+    if max_read_chars > MAX_READ_CHARS_CEILING:
+        raise ConfigError(
+            f"Config field files.max_read_chars must be at most {MAX_READ_CHARS_CEILING}."
+        )
+    section["max_read_chars"] = max_read_chars
+    section["max_write_bytes"] = _require_positive_int(
+        section.get("max_write_bytes", DEFAULT_MAX_WRITE_BYTES), "files.max_write_bytes"
+    )
+    section["max_list_entries"] = _require_positive_int(
+        section.get("max_list_entries", DEFAULT_MAX_LIST_ENTRIES), "files.max_list_entries"
+    )
 
 
 def _validate_web_search_optional_fields(config: dict[str, Any]) -> None:

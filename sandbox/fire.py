@@ -23,6 +23,14 @@ from pathlib import Path
 from typing import Any, Protocol, cast
 
 from agent.broker_client import HostServiceError
+from agent.files import (
+    DEFAULT_MAX_LIST_ENTRIES,
+    DEFAULT_MAX_READ_CHARS,
+    DEFAULT_MAX_WRITE_BYTES,
+    MAX_READ_CHARS_CEILING,
+    FilesConfigError,
+    parse_allowed_roots,
+)
 from agent.protocol import decode_event, encode_event
 from agent.tools import (
     CAPABILITY_TOOL_NAMES,
@@ -1800,6 +1808,23 @@ def _validate_agent_config_payload(payload: Mapping[str, Any]) -> None:
     subagents = payload.get("subagents")
     if subagents is not None and not isinstance(subagents, Mapping):
         raise FirecrackerConfigError("config.subagents must be an object when provided.")
+    files = payload.get("files")
+    if files is not None:
+        if not isinstance(files, Mapping):
+            raise FirecrackerConfigError("config.files must be an object when provided.")
+        roots = files.get("allowed_roots")
+        if roots is not None and (
+            not isinstance(roots, list) or not all(isinstance(item, str) for item in roots)
+        ):
+            raise FirecrackerConfigError("config.files.allowed_roots must be a list of strings.")
+        for cap in ("max_read_chars", "max_write_bytes", "max_list_entries"):
+            value = files.get(cap)
+            if value is None:
+                continue
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise FirecrackerConfigError(
+                    f"config.files.{cap} must be an integer greater than zero."
+                )
     host_services = payload.get("host_services")
     if host_services is not None:
         if not isinstance(host_services, Mapping):
@@ -2021,6 +2046,10 @@ def _sanitize_agent_config_for_mmds(config: Mapping[str, Any]) -> dict[str, Any]
         # boundary or `shell.max_output_chars` and `shell.env_denylist` would be
         # host-only knobs that change nothing in Fire mode.
         "shell": _sanitize_shell_for_mmds(config),
+        # The file tools run in the guest against guest paths, so the root
+        # allowlist and its caps have to cross or `files.allowed_roots` would be a
+        # host-only knob that changes nothing in Fire mode.
+        "files": _sanitize_files_for_mmds(config),
         "subagents": _sanitize_subagents_for_mmds(config),
         # The guest builds the `now` block in every prompt, so the zone name has
         # to cross. Only the name does -- see _sanitize_runtime_for_mmds.
@@ -2095,6 +2124,51 @@ def _sanitize_shell_for_mmds(config: Mapping[str, Any]) -> dict[str, Any]:
         "env_denylist": denylist,
         "max_output_chars": max_output_chars,
     }
+
+
+def _sanitize_files_for_mmds(config: Mapping[str, Any]) -> dict[str, Any]:
+    """Produce the `files` block delivered to the guest via MMDS.
+
+    Four keys cross, all of them values the operator wrote: `allowed_roots` as a
+    list of strings and the three caps as ints. The roots are re-validated here
+    with `parse_allowed_roots` in its strict (non-expanding) form, so a host-only
+    spelling — a leading `~`, a relative path — is refused rather than expanded:
+    expanding one would write a *host* directory name into the guest's payload.
+    That check duplicates the one `load_config` already made, deliberately: this
+    function is the last thing between a config dict and the guest, and a
+    `FireSandbox` built from a config that never went through `load_config` must
+    fail here rather than forward whatever it was handed.
+
+    An absent `allowed_roots` stays absent, and the guest applies its own fixed
+    mount points (`FIRE_DEFAULT_ROOTS`) rather than anything derived from the host.
+    A cap that is missing or not a usable positive int becomes the documented
+    default instead of crossing as-is.
+    """
+    raw = config.get("files")
+    src: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
+
+    payload: dict[str, Any] = {}
+    if src.get("allowed_roots") is not None:
+        try:
+            roots = parse_allowed_roots(src["allowed_roots"])
+        except FilesConfigError as exc:
+            raise FirecrackerConfigError(f"config.files.allowed_roots is invalid: {exc}") from exc
+        payload["allowed_roots"] = [str(root) for root in roots]
+
+    def _cap(key: str, default: int, *, maximum: int | None = None) -> int:
+        value = src.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            return default
+        if maximum is not None and value > maximum:
+            return maximum
+        return value
+
+    payload["max_read_chars"] = _cap(
+        "max_read_chars", DEFAULT_MAX_READ_CHARS, maximum=MAX_READ_CHARS_CEILING
+    )
+    payload["max_write_bytes"] = _cap("max_write_bytes", DEFAULT_MAX_WRITE_BYTES)
+    payload["max_list_entries"] = _cap("max_list_entries", DEFAULT_MAX_LIST_ENTRIES)
+    return payload
 
 
 def _sanitize_subagents_for_mmds(config: Mapping[str, Any]) -> dict[str, Any]:

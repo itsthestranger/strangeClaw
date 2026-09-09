@@ -29,6 +29,7 @@ from agent.files import (
     PathPolicy,
     PathPolicyError,
     is_probably_binary,
+    parse_allowed_roots,
     read_chunk,
 )
 
@@ -405,6 +406,116 @@ def test_config_exposes_a_policy() -> None:
     config = FilesConfig.from_config({"files": {"allowed_roots": ["/srv/data"]}}, "fire")
     assert config.policy.allowed_roots == (Path("/srv/data"),)
     assert isinstance(config.policy.resolve_for_read("/etc/passwd"), PathPolicyError)
+
+
+# --- configured roots: host expansion and the Yolo outputs root -------------
+
+
+def test_parse_allowed_roots_expands_tilde_and_relative_on_the_host(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+
+    roots = parse_allowed_roots(
+        ["~", "~/notes", "work", "./deeper/dir"],
+        expand_host_paths=True,
+        base_dir=tmp_path / "cwd",
+    )
+
+    assert roots == (
+        home,
+        home / "notes",
+        tmp_path / "cwd" / "work",
+        tmp_path / "cwd" / "deeper" / "dir",
+    )
+    assert all(root.is_absolute() for root in roots)
+    assert not any("~" in str(root) for root in roots)
+
+
+def test_parse_allowed_roots_uses_the_process_cwd_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert parse_allowed_roots(["work"], expand_host_paths=True) == ((tmp_path / "work").resolve(),)
+
+
+def test_parse_allowed_roots_refuses_a_tilde_without_expansion() -> None:
+    with pytest.raises(FilesConfigError, match="must not start with '~' in Fire mode"):
+        parse_allowed_roots(["~/work"])
+
+
+def test_parse_allowed_roots_refuses_an_unresolvable_home(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`~someuser` with no password-database entry is refused, never kept literal."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    with pytest.raises(FilesConfigError, match="home directory cannot be determined"):
+        parse_allowed_roots(["~nosuchuser1234/work"], expand_host_paths=True)
+
+
+def test_parse_allowed_roots_refuses_a_root_that_expands_to_the_filesystem_root(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", "/")
+    with pytest.raises(FilesConfigError, match="resolves to the filesystem root"):
+        parse_allowed_roots(["~"], expand_host_paths=True)
+
+
+def test_from_config_refuses_a_tilde_root_it_is_handed(tmp_path: Path) -> None:
+    """A config that reached a runtime with a tilde in it is refused, not guessed at.
+
+    `load_config` expands Yolo roots on the host; anything that arrives here still
+    holding a `~` came from somewhere that did not, and treating it as a literal
+    directory name would silently narrow the allowlist to a directory called `~`.
+    """
+    with pytest.raises(FilesConfigError, match="must not start with '~'"):
+        FilesConfig.from_config(
+            {"files": {"allowed_roots": ["~/work"]}}, "yolo", session_outputs_dir=tmp_path
+        )
+
+
+def test_configured_yolo_roots_gain_the_session_outputs_root(tmp_path: Path) -> None:
+    """The agent is told to write its outputs there, so it has to be allowed to."""
+    outputs = tmp_path / "sessions" / "s1" / "outputs"
+    config = FilesConfig.from_config(
+        {"files": {"allowed_roots": [str(tmp_path / "work")]}},
+        "yolo",
+        session_outputs_dir=outputs,
+    )
+    assert config.allowed_roots == (tmp_path / "work", outputs)
+    assert config.policy.resolve_for_write(str(outputs / "report.md")) == outputs / "report.md"
+
+
+def test_configured_yolo_roots_keep_an_outputs_dir_already_covered(tmp_path: Path) -> None:
+    outputs = tmp_path / "work" / "outputs"
+    config = FilesConfig.from_config(
+        {"files": {"allowed_roots": [str(tmp_path / "work")]}},
+        "yolo",
+        session_outputs_dir=outputs,
+    )
+    assert config.allowed_roots == (tmp_path / "work",)
+
+
+def test_configured_fire_roots_do_not_gain_a_session_outputs_root(tmp_path: Path) -> None:
+    """In Fire the roots are guest paths; a host outputs directory is meaningless."""
+    config = FilesConfig.from_config(
+        {"files": {"allowed_roots": ["/workspace"]}},
+        "fire",
+        session_outputs_dir=tmp_path / "outputs",
+    )
+    assert config.allowed_roots == (Path("/workspace"),)
+
+
+def test_sixteen_configured_yolo_roots_plus_outputs_is_refused(tmp_path: Path) -> None:
+    roots = [str(tmp_path / f"r{index}") for index in range(MAX_ALLOWED_ROOTS)]
+    with pytest.raises(FilesConfigError, match="exceeds the 16-root limit"):
+        FilesConfig.from_config(
+            {"files": {"allowed_roots": roots}},
+            "yolo",
+            session_outputs_dir=tmp_path / "outputs",
+        )
 
 
 # --- content helpers -------------------------------------------------------

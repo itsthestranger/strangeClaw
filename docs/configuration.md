@@ -150,7 +150,63 @@ only the string the model supplied, never the resolved host path. `file_write`
 and `file_edit` additionally refuse to write through a symlink. If the root
 allowlist cannot be built, all four tools are removed from the action surface and
 the reason is logged — a misconfigured root never silently widens or narrows what
-the agent may touch.
+the agent may touch. The allowlist itself is configured under
+[`files`](#files).
+
+## Files
+
+The `files` section configures the root allowlist the four file tools check every
+path against, plus the three budgets they answer to:
+
+```yaml
+files:
+  allowed_roots: ["~/projects/notes", "./workspace"]
+  max_read_chars: 20000      # default file_read window; per-call ceiling is 200000
+  max_write_bytes: 1048576   # largest single file_write payload
+  max_list_entries: 500      # entries one list_dir call may return
+```
+
+The whole section is optional, and so is `allowed_roots` inside it — the caps
+default to the values above, and the roots default per mode:
+
+| Mode | Default roots |
+| --- | --- |
+| Fire | `/output`, `/workspace`, `/tmp/strangeclaw-work` — fixed mount points inside the microVM |
+| Yolo | `<cwd>/workspace` plus this session's outputs directory, `~/.strangeclaw/sessions/<id>/outputs` |
+
+`$HOME` is never a default root in Yolo: a default that resolves to the home
+directory is refused at startup rather than used, so widening that far has to be
+an explicit `allowed_roots` entry. In Yolo the session outputs directory is
+*always* a root — it is appended to a configured `allowed_roots` when no listed
+root already contains it — because every prompt tells the agent to leave the
+user's files there and the adapter exports what it finds. In Fire the roots are
+guest paths, nothing is appended, and an `allowed_roots` that omits `/output`
+therefore leaves the agent unable to write the directory its artefacts are copied
+back from. At most 16 roots either way, and no root may be `/` or contain a `..`
+segment.
+
+**`~` and relative roots are host-only, and are resolved on the host.** In Yolo
+the roots name directories on the machine the operator is sitting at, so `~`,
+`~user` and a path relative to the process cwd are expanded and resolved once, at
+config load, and the section is rewritten with the absolute results. Nothing
+downstream — no prompt, no tool, no policy check — ever sees a tilde. In Fire the
+roots name mount points inside the microVM, where neither spelling means
+anything and expanding one would put a *host* directory name into the guest's
+payload, so both are refused at config load with a message saying so. A missing
+or unrecognised `mode` is treated as Fire, the conservative reading.
+
+In Fire mode the validated `files` section crosses to the guest via MMDS: the
+roots as the strings the host checked, the caps as integers. The guest builds its
+own `PathPolicy` from them, so `files.allowed_roots` is a live knob in both modes
+rather than a host-only one.
+
+Everything in this section fails closed. A malformed value — a non-mapping
+section, an unknown key, a non-absolute or `..`-bearing root, more than 16 roots,
+a cap that is not a positive integer or a `max_read_chars` above the 200000
+ceiling — is a fatal config error at startup, never a fallback to a wider
+default. If a runtime is nonetheless handed a root list it cannot build (a config
+that never went through validation, say), all four file tools drop out of the
+action surface with the reason logged, and the other tools keep working.
 
 ## Shell Environment
 
