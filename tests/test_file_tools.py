@@ -22,6 +22,7 @@ from agent.tools import (
     CAPABILITY_TOOL_NAMES,
     FILE_TOOL_NAMES,
     MAX_LIST_DIR_DEPTH,
+    SHELL_SESSION_TOOL_NAMES,
     Tools,
     _atomic_write_bytes,
 )
@@ -79,7 +80,10 @@ def test_file_tools_are_enabled_by_default(root: Path) -> None:
 def test_schema_exposes_the_eight_capability_tools(root: Path) -> None:
     names = {item["name"] for item in _tools(root).schema()}
 
-    assert names == set(CAPABILITY_TOOL_NAMES)
+    # The background-session tools are registered capabilities that default off
+    # (one shared toggle, `tools.shell_sessions`), so the default schema is the
+    # rest of the registry.
+    assert names == set(CAPABILITY_TOOL_NAMES) - set(SHELL_SESSION_TOOL_NAMES)
 
 
 def test_disabled_file_tools_are_absent_from_the_schema(root: Path) -> None:

@@ -449,22 +449,32 @@ class SessionManager:
         """Describe every session this manager owns, running or finished."""
         now = time.monotonic()
         with self._cond:
-            return [
-                {
-                    "session_id": s.session_id,
-                    "pid": s.proc.pid,
-                    "command": s.command,
-                    "workdir": s.workdir,
-                    "tty": s.tty,
-                    "running": s.exit_code is None,
-                    "exit_code": s.exit_code,
-                    "elapsed_seconds": round(s.elapsed_seconds(now), 3),
-                    "dropped_bytes": s.dropped_bytes,
-                    "buffered_bytes": len(s.buffer),
-                    "timed_out": s.timed_out,
-                }
-                for s in self._sessions.values()
-            ]
+            return [_describe(session, now) for session in self._sessions.values()]
+
+    def info(self, session_id: str) -> dict[str, Any]:
+        """Describe one session, in the same shape `list` uses.
+
+        Raises `SessionNotFound` for an id this manager does not own, so a caller
+        that wants one session's state does not have to scan `list`.
+        """
+        now = time.monotonic()
+        with self._cond:
+            return _describe(self._require_locked(session_id), now)
+
+    def reset(self) -> int:
+        """Kill every running session and forget them all.
+
+        This is the task-boundary operation: a session is scratch for one task, so
+        the next task must inherit neither a live child nor an id nor buffered
+        output from the previous one. `kill_all` on its own leaves the finished
+        sessions listable, which is right *within* a task and wrong across two.
+        Returns how many sessions were still running.
+        """
+        running = self.kill_all()
+        with self._cond:
+            self._sessions.clear()
+            self._cond.notify_all()
+        return running
 
     def shutdown(self) -> None:
         """Kill every session and stop the watchdog. Safe to call twice."""
@@ -512,6 +522,30 @@ class SessionManager:
         if session is None:
             raise SessionNotFound(f"No background session with id {session_id!r}.")
         return session
+
+
+def _describe(session: _Session, now: float) -> dict[str, Any]:
+    """One session's public state. Caller holds the condition lock.
+
+    ``buffered_bytes`` and ``pending_chars`` together say whether a poll would
+    return anything more: the first is what the reader thread has collected and
+    nothing has decoded yet, the second what a previous poll decoded past its
+    own budget.
+    """
+    return {
+        "session_id": session.session_id,
+        "pid": session.proc.pid,
+        "command": session.command,
+        "workdir": session.workdir,
+        "tty": session.tty,
+        "running": session.exit_code is None,
+        "exit_code": session.exit_code,
+        "elapsed_seconds": round(session.elapsed_seconds(now), 3),
+        "dropped_bytes": session.dropped_bytes,
+        "buffered_bytes": len(session.buffer),
+        "pending_chars": len(session.pending_text),
+        "timed_out": session.timed_out,
+    }
 
 
 def _new_session_id(existing: dict[str, _Session]) -> str:

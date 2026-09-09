@@ -688,7 +688,14 @@ class Agent:
         if task_event is None:
             self._tools.reset_task_state()
             return
-        self._run_task_guarded(task_event)
+        try:
+            self._run_task_guarded(task_event)
+        finally:
+            # A single-task run has no later task-start reset and never reads a
+            # `stop`, so this is the only place its background sessions and
+            # spilled output can be cleaned up. Yolo builds one Agent per task,
+            # which is exactly this path.
+            self._tools.reset_task_state()
 
     def run_forever(self) -> None:
         """Run tasks from transport input until a stop event arrives while idle."""

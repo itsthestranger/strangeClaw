@@ -56,6 +56,10 @@ tools:
   list_dir: true                # Low risk: list a directory inside the allowed roots
   file_write: true              # Medium risk: create, overwrite or append a whole file
   file_edit: true               # Medium risk: replace one exact substring in a file
+  # One toggle for all four background-session tools (shell_start, shell_poll,
+  # shell_write, shell_kill): a command the agent starts and does not wait for.
+  # High risk, and off by default. There are no per-tool keys for the four.
+  shell_sessions: false         # High risk: background/interactive commands
   spawn_subagent: false         # Orchestration: delegate a subtask to a child agent
 
 shell:
@@ -78,6 +82,17 @@ shell:
   # stream. A single call may override this with the `max_output_chars`
   # argument, up to a hard ceiling of 100000.
   max_output_chars: 8000
+
+  # Background sessions (tools.shell_sessions). Only *running* sessions count
+  # against max_sessions, so a finished one holds no slot.
+  max_sessions: 3
+  # Per-session cap on output the agent has not read yet. Past it the oldest
+  # bytes are dropped and counted in the poll's dropped_bytes, so a runaway
+  # process costs a bounded amount of memory instead of growing without limit.
+  session_buffer_bytes: 262144
+  # Wall-clock limit per session; a session that outlives it is killed. This is
+  # what stops a forgotten dev server from running for the rest of the day.
+  session_max_seconds: 900
 
 files:
   # Root allowlist for file_read, list_dir, file_write and file_edit. Every path

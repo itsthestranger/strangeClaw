@@ -36,6 +36,12 @@ from agent.tools import (
     CAPABILITY_TOOL_NAMES,
     DEFAULT_SHELL_ENV_DENYLIST,
     DEFAULT_SHELL_MAX_OUTPUT_CHARS,
+    DEFAULT_SHELL_MAX_SESSIONS,
+    DEFAULT_SHELL_SESSION_BUFFER_BYTES,
+    DEFAULT_SHELL_SESSION_MAX_SECONDS,
+    MIN_SHELL_SESSION_BUFFER_BYTES,
+    SHELL_SESSION_TOOL_NAMES,
+    SHELL_SESSIONS_TOGGLE,
     default_tool_toggles,
 )
 from agent.transport import DEFAULT_MAX_FRAME_BYTES, derive_max_frame_bytes
@@ -1914,6 +1920,9 @@ def _coerce_agent_config_template(
                 "env_passthrough": [],
                 "env_denylist": list(DEFAULT_SHELL_ENV_DENYLIST),
                 "max_output_chars": DEFAULT_SHELL_MAX_OUTPUT_CHARS,
+                "max_sessions": DEFAULT_SHELL_MAX_SESSIONS,
+                "session_buffer_bytes": DEFAULT_SHELL_SESSION_BUFFER_BYTES,
+                "session_max_seconds": DEFAULT_SHELL_SESSION_MAX_SECONDS,
             },
             "subagents": {
                 "enabled": False,
@@ -1943,6 +1952,13 @@ def _sanitize_agent_config_for_mmds(config: Mapping[str, Any]) -> dict[str, Any]
         # via MMDS. Capability tools default on; spawn_subagent defaults off.
         tools = {name: bool(tools_raw.get(name, True)) for name in CAPABILITY_TOOL_NAMES}
         tools["spawn_subagent"] = bool(tools_raw.get("spawn_subagent", False))
+        # The four background-session tools share one operator toggle,
+        # `tools.shell_sessions`, and it defaults off -- so they must be resolved
+        # from it rather than from the default-on rule above, which would enable
+        # them in the guest for a host that never asked for them.
+        sessions_enabled = bool(tools_raw.get(SHELL_SESSIONS_TOGGLE, False))
+        for name in SHELL_SESSION_TOOL_NAMES:
+            tools[name] = sessions_enabled
     else:
         tools = default_tool_toggles()
 
@@ -2091,6 +2107,11 @@ def _sanitize_shell_for_mmds(config: Mapping[str, Any]) -> dict[str, Any]:
     Only names and limits cross: `env_passthrough` carries variable *names* (the
     guest reads the values from its own environment), and `env_denylist` carries
     glob patterns. No value from the host environment is copied here.
+
+    The background-session limits cross for the same reason `max_output_chars`
+    does: the sessions run in the guest, so `max_sessions`,
+    `session_buffer_bytes` and `session_max_seconds` would otherwise be host-only
+    knobs that change nothing in Fire mode.
     """
     raw = config.get("shell")
     src: Mapping[str, Any] = raw if isinstance(raw, Mapping) else {}
@@ -2119,10 +2140,23 @@ def _sanitize_shell_for_mmds(config: Mapping[str, Any]) -> dict[str, Any]:
     else:
         max_output_chars = max_output_chars_raw
 
+    def _limit(key: str, default: int, minimum: int = 1) -> int:
+        value = src.get(key, default)
+        if isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+            return default
+        return value
+
     return {
         "env_passthrough": passthrough,
         "env_denylist": denylist,
         "max_output_chars": max_output_chars,
+        "max_sessions": _limit("max_sessions", DEFAULT_SHELL_MAX_SESSIONS),
+        "session_buffer_bytes": _limit(
+            "session_buffer_bytes",
+            DEFAULT_SHELL_SESSION_BUFFER_BYTES,
+            minimum=MIN_SHELL_SESSION_BUFFER_BYTES,
+        ),
+        "session_max_seconds": _limit("session_max_seconds", DEFAULT_SHELL_SESSION_MAX_SECONDS),
     }
 
 

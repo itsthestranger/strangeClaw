@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import re
 import shlex
 import threading
@@ -2891,3 +2892,50 @@ def test_execution_action_surface_offers_the_skill_control_tools() -> None:
     names = {entry["name"] for entry in payload["tool_schemas"]}
 
     assert {"agent_list_skills", "agent_activate_skill"} <= names
+
+
+def test_single_task_run_kills_background_sessions_when_the_task_ends(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """`Agent.run()` cleans up after its one task: no orphaned background process.
+
+    Yolo builds one Agent per task, so nothing later resets the tools; the run
+    itself has to kill what the task started.
+    """
+    scripted_llm = ScriptedLLM(
+        responses=[
+            LLMResponse(text='{"steps":["start"]}', action=None, usage=None),
+            LLMResponse(
+                text="",
+                action=ToolCall(tool="shell_start", args={"command": "sleep 60"}),
+            ),
+            LLMResponse(text="", action=ToolCall(tool="agent_done", args={"reply": "ok"})),
+        ]
+    )
+    monkeypatch.setattr(agent_module, "_build_default_llm_runtime", lambda config: scripted_llm)
+    config = _agent_config()
+    config["tools"] = {"shell_sessions": True}
+
+    host_transport, agent_transport = InProcessTransport.pair()
+    agent = Agent(
+        transport=agent_transport,
+        skills_dir=str(_skills_root()),
+        agent_config=config,
+        output_dir=str(tmp_path),
+    )
+    worker = threading.Thread(target=agent.run)
+    worker.start()
+    host_transport.send(_task_event())
+    events = _collect_until_done(host_transport)
+    worker.join(timeout=5.0)
+    assert not worker.is_alive()
+
+    started = [e for e in events if e.get("type") == "action" and e.get("tool") == "shell_start"]
+    assert len(started) == 1
+    stdout = started[0]["result"]["stdout"]
+    pid = json.loads(stdout[stdout.index("{") : stdout.rindex("}") + 1])["pid"]
+    assert isinstance(pid, int)
+
+    # The process group was killed at task end; a live pid would answer signal 0.
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)

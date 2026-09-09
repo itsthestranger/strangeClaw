@@ -273,7 +273,10 @@ def test_spilled_output_is_absent_from_done_files(tmp_path: Path, make_agent: Ag
     )
     spill_path = shell_action["result"]["full_stdout_path"]
     assert spill_path == str(output_dir / ".logs" / "sess-spill-1.out")
-    assert Path(spill_path).exists()
+    # Spill files are per-task scratch: the model can `grep` them while the task
+    # runs, and the run's task-end reset removes them along with any background
+    # sessions, the same as the persistent loop does on `stop`.
+    assert not Path(spill_path).exists()
 
     done = events[-1]
     exported = {entry["path"] for entry in done["files"]}

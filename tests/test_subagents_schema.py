@@ -142,6 +142,28 @@ def test_allowed_tools_must_be_subset_of_parent() -> None:
     assert "http_request" in envelope["reason"]
 
 
+def test_allowed_tools_rejects_a_session_tool_the_parent_lacks() -> None:
+    """`tools.shell_sessions` off means the four names are not in the parent's set."""
+    agent = _make_agent(_config(), runner=_FakeRunner({"success": True, "status": "completed"}))
+
+    envelope = _dispatch_spawn(agent, {"task": "t", "allowed_tools": ["shell_poll"]})
+
+    assert envelope["status"] == "invalid_request"
+    assert "shell_poll" in envelope["reason"]
+
+
+def test_allowed_tools_accepts_a_session_tool_the_parent_has() -> None:
+    runner = _FakeRunner({"success": True, "status": "completed"})
+    config = _config()
+    config["tools"]["shell_sessions"] = True
+    agent = _make_agent(config, runner=runner)
+
+    envelope = _dispatch_spawn(agent, {"task": "t", "allowed_tools": ["shell_poll"]})
+
+    assert envelope["status"] == "completed"
+    assert runner.requests[0]["allowed_tools"] == ["shell_poll"]
+
+
 def test_allowed_tools_cannot_include_spawn_subagent() -> None:
     agent = _make_agent(_config(), runner=_FakeRunner({"success": True, "status": "completed"}))
     envelope = _dispatch_spawn(agent, {"task": "t", "allowed_tools": ["spawn_subagent"]})

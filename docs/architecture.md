@@ -148,6 +148,9 @@ runtime and can be enabled or disabled in config:
   roots. Medium risk.
 - `file_edit`: replace one exact substring in a file inside the allowed roots.
   Medium risk.
+- `shell_start`, `shell_poll`, `shell_write`, `shell_kill`: run a command in the
+  background, read its output, feed its stdin, stop it. High risk, off by
+  default, and gated by one toggle for all four (`tools.shell_sessions`).
 
 Disabled tools are removed from the model's action surface.
 
@@ -212,6 +215,29 @@ paging or searching one document costs a single broker call. The cache lives in
 guest memory, is bounded by `web_fetch.max_response_bytes` per entry, and is
 cleared by `Tools.reset_task_state()` along with the shell spills. `extract: raw`
 with no reading arguments returns the broker's envelope unchanged.
+
+### Background sessions
+
+`shell` is one-shot: `timeout_seconds` kills whatever outlives it and the loop
+blocks until it does, so a dev server, a full test run or a program that prompts
+has no home there. `shell_start` / `shell_poll` / `shell_write` / `shell_kill`
+give those commands one, layered on `agent/shell_sessions.py`'s `SessionManager`:
+a detached child per session in its own process group, a daemon reader thread
+draining it into a bounded ring, and one watchdog enforcing
+`shell.session_max_seconds`. Waiting becomes voluntary and bounded — a poll may
+block up to 30 seconds and returns the moment output arrives or the child exits.
+
+Output is paged rather than truncated: a poll returns at most
+`shell.max_output_chars` (or its own `max_chars`) and the remainder stays
+buffered, with `has_more` saying so, while the ring's own overflow is reported as
+`dropped_bytes` rather than hidden. `shell_poll` without a `session_id` lists the
+sessions, so a lost id is recoverable without a new process.
+
+The manager belongs to the `Tools` instance, which makes the ownership boundaries
+fall out for free: a subagent builds its own `Tools`, so it gets its own manager
+and cannot see, read or kill a parent's session. `Tools.reset_task_state()` kills
+every session and forgets the table, so the agent's existing calls at task start
+and on stop mean no child, id or buffer survives a task.
 
 ## Skills
 

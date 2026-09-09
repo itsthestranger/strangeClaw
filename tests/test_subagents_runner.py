@@ -131,6 +131,10 @@ def test_build_child_config_restricts_tools_and_disables_recursion(tmp_path: Pat
         "list_dir": False,
         "file_write": False,
         "file_edit": False,
+        "shell_start": False,
+        "shell_poll": False,
+        "shell_write": False,
+        "shell_kill": False,
         "spawn_subagent": False,
     }
     assert config["subagents"]["enabled"] is False
@@ -440,3 +444,49 @@ def test_child_cannot_gain_a_file_tool_the_parent_lacks(tmp_path: Path) -> None:
     assert config["tools"]["file_read"] is True
     assert config["tools"]["file_write"] is False
     assert config["tools"]["file_edit"] is False
+
+
+def test_child_gets_its_own_session_manager(tmp_path: Path) -> None:
+    """No code arranges this: the child builds its own `Tools`, so its own manager."""
+    runner = _make_runner(
+        _ScriptedLLM([]),
+        tmp_path,
+        parent_enabled_tools=list(CAPABILITY_TOOL_NAMES),
+    )
+    parent_tools = Tools(
+        config={"tools": {"shell_sessions": True}}, output_dir=str(tmp_path / "parent")
+    )
+    child_config = runner._build_child_config(
+        {"allowed_tools": ["shell_start", "shell_poll", "shell_kill"]}, max_iterations=5
+    )
+    child_tools = Tools(config=child_config, output_dir=str(tmp_path / "child"))
+    try:
+        # The narrowed subset is what the child sees, `shell_write` included out.
+        assert "shell_poll" in child_tools.list_enabled()
+        assert "shell_write" not in child_tools.list_enabled()
+
+        started = parent_tools.execute(ToolCall(tool="shell_start", args={"command": "sleep 60"}))
+        assert started.exit_code == 0
+        session_id = json.loads(started.stdout.split("\n")[1])["session_id"]
+
+        # Two managers, and the parent's session is invisible to the child.
+        assert parent_tools._session_manager() is not child_tools._session_manager()
+        listing = child_tools.execute(ToolCall(tool="shell_poll", args={}))
+        assert listing.exit_code == 0
+        assert '"sessions":[]' in listing.stdout
+        refused = child_tools.execute(ToolCall(tool="shell_kill", args={"session_id": session_id}))
+        assert refused.exit_code == 1
+        assert "No background session" in refused.stderr
+    finally:
+        parent_tools.shutdown()
+        child_tools.shutdown()
+
+
+def test_child_cannot_gain_a_session_tool_the_parent_lacks(tmp_path: Path) -> None:
+    runner = _make_runner(_ScriptedLLM([]), tmp_path, parent_enabled_tools=["shell"])
+
+    config = runner._build_child_config({"allowed_tools": ["shell", "shell_start"]}, 5)
+    child_tools = Tools(config=config, output_dir=str(tmp_path))
+
+    assert config["tools"]["shell_start"] is False
+    assert child_tools.list_enabled() == ["shell"]

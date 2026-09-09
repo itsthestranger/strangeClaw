@@ -10,7 +10,12 @@ import pytest
 
 from agent.broker_client import HostServiceError
 from agent.llm_types import ToolCall
-from agent.tools import CAPABILITY_TOOL_NAMES, SHELL_ENV_ALLOWLIST, Tools
+from agent.tools import (
+    CAPABILITY_TOOL_NAMES,
+    SHELL_ENV_ALLOWLIST,
+    SHELL_SESSION_TOOL_NAMES,
+    Tools,
+)
 from tests.fakes import FakeBrokerClient
 
 
@@ -713,9 +718,18 @@ def _wrapper_count(text: str) -> int:
     return text.count("--- BEGIN DATA ---")
 
 
+def _every_tool() -> Tools:
+    """A `Tools` with every capability tool on, background sessions included.
+
+    `Tools(config={})` leaves the default-off session tools out of the schema, so
+    the schema-shape tests below would silently stop covering four tools.
+    """
+    return Tools(config={"tools": {"shell_sessions": True}})
+
+
 def test_capability_tool_schema_parameters_all_have_descriptions() -> None:
     """Every parameter LiteLLM would forward to native tool calling is described."""
-    schemas = Tools(config={}).schema()
+    schemas = _every_tool().schema()
 
     for tool_schema in schemas:
         properties = tool_schema["parameters"]["properties"]
@@ -728,7 +742,7 @@ def test_capability_tool_schema_parameters_all_have_descriptions() -> None:
 
 def test_capability_tool_descriptions_are_at_most_80_words() -> None:
     """Tool descriptions sit in every execution turn's token budget (K1.8)."""
-    schemas = Tools(config={}).schema()
+    schemas = _every_tool().schema()
 
     for tool_schema in schemas:
         word_count = len(tool_schema["description"].split())
@@ -738,8 +752,8 @@ def test_capability_tool_descriptions_are_at_most_80_words() -> None:
 
 
 def test_capability_tool_schema_names_snapshot() -> None:
-    """`Tools.schema()` exposes exactly the registered capability tools, all enabled."""
-    schemas = Tools(config={}).schema()
+    """`Tools.schema()` exposes every registered capability tool when all are on."""
+    schemas = _every_tool().schema()
 
     assert {item["name"] for item in schemas} == set(CAPABILITY_TOOL_NAMES)
     assert set(CAPABILITY_TOOL_NAMES) == {
@@ -751,7 +765,20 @@ def test_capability_tool_schema_names_snapshot() -> None:
         "list_dir",
         "file_write",
         "file_edit",
+        "shell_start",
+        "shell_poll",
+        "shell_write",
+        "shell_kill",
     }
+
+
+def test_default_schema_omits_the_background_session_tools() -> None:
+    """The session tools are the one capability group that defaults off."""
+    schemas = Tools(config={}).schema()
+
+    assert {item["name"] for item in schemas} == set(CAPABILITY_TOOL_NAMES) - set(
+        SHELL_SESSION_TOOL_NAMES
+    )
 
 
 # --- web_fetch reading: extract, offset, max_chars, find, and the page cache ---

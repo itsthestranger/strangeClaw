@@ -22,6 +22,10 @@ from agent.files import (
 from agent.tools import (
     DEFAULT_SHELL_ENV_DENYLIST,
     DEFAULT_SHELL_MAX_OUTPUT_CHARS,
+    DEFAULT_SHELL_MAX_SESSIONS,
+    DEFAULT_SHELL_SESSION_BUFFER_BYTES,
+    DEFAULT_SHELL_SESSION_MAX_SECONDS,
+    MIN_SHELL_SESSION_BUFFER_BYTES,
     default_tool_toggles,
 )
 from agent.transport import derive_max_frame_bytes
@@ -301,7 +305,9 @@ def _validate_shell_optional_fields(config: dict[str, Any]) -> None:
     variables an operator wants forwarded, and defaults to empty. `env_denylist`
     is the other half of that composition: the allowlist decides what is
     inherited, the denylist decides which names the *model* may add through the
-    tool's `env` argument. `max_output_chars` is the shell output budget.
+    tool's `env` argument. `max_output_chars` is the shell output budget, and
+    `max_sessions`/`session_buffer_bytes`/`session_max_seconds` bound the
+    background sessions the `shell_start` family runs.
     """
     shell_section = config.get("shell")
     if shell_section is None:
@@ -313,6 +319,7 @@ def _validate_shell_optional_fields(config: dict[str, Any]) -> None:
     _normalize_shell_env_passthrough(shell_section)
     _normalize_shell_env_denylist(shell_section)
     _normalize_shell_max_output_chars(config, shell_section)
+    _normalize_shell_session_limits(shell_section)
 
 
 def _normalize_shell_env_passthrough(shell_section: dict[str, Any]) -> None:
@@ -395,6 +402,38 @@ def _normalize_shell_max_output_chars(
     if max_output_chars <= 0:
         raise ConfigError("Config field shell.max_output_chars must be greater than zero.")
     shell_section["max_output_chars"] = max_output_chars
+
+
+def _normalize_shell_session_limits(shell_section: dict[str, Any]) -> None:
+    """Set the three background-session limits, or reject an unusable value.
+
+    These bound the `shell_start` / `shell_poll` / `shell_write` / `shell_kill`
+    group: how many commands may run in the background at once, how much
+    undelivered output each keeps before the oldest bytes are dropped, and how
+    long one may live before the watchdog kills it. They are normalized here (and
+    forwarded to a Fire guest) rather than defaulted inside the tool, so an
+    operator's number is either honoured or reported -- never quietly replaced.
+    The buffer has a floor because a ring smaller than one read chunk cannot hold
+    a line of output; the session manager refuses to be built below it.
+    """
+    shell_section["max_sessions"] = _require_positive_int(
+        shell_section.get("max_sessions", DEFAULT_SHELL_MAX_SESSIONS),
+        "shell.max_sessions",
+    )
+    buffer_bytes = _require_positive_int(
+        shell_section.get("session_buffer_bytes", DEFAULT_SHELL_SESSION_BUFFER_BYTES),
+        "shell.session_buffer_bytes",
+    )
+    if buffer_bytes < MIN_SHELL_SESSION_BUFFER_BYTES:
+        raise ConfigError(
+            "Config field shell.session_buffer_bytes must be at least "
+            f"{MIN_SHELL_SESSION_BUFFER_BYTES} bytes."
+        )
+    shell_section["session_buffer_bytes"] = buffer_bytes
+    shell_section["session_max_seconds"] = _require_positive_int(
+        shell_section.get("session_max_seconds", DEFAULT_SHELL_SESSION_MAX_SECONDS),
+        "shell.session_max_seconds",
+    )
 
 
 _FILES_KEYS = ("allowed_roots", "max_read_chars", "max_write_bytes", "max_list_entries")

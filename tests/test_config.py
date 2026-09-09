@@ -192,6 +192,90 @@ def test_load_config_rejects_non_positive_shell_max_output_chars(tmp_path: Path)
         load_config(config_path)
 
 
+def test_load_config_defaults_the_shell_session_limits(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    config = _base_config(api_key="plain-key")
+    config["shell"] = {"max_output_chars": 8000}
+    _write_config(config_path, config)
+
+    loaded = load_config(config_path)
+
+    assert loaded["shell"]["max_sessions"] == 3
+    assert loaded["shell"]["session_buffer_bytes"] == 256 * 1024
+    assert loaded["shell"]["session_max_seconds"] == 900
+
+
+def test_load_config_keeps_operator_shell_session_limits(tmp_path: Path) -> None:
+    config_path = tmp_path / "config.yaml"
+    config = _base_config(api_key="plain-key")
+    config["shell"] = {
+        "max_sessions": 1,
+        "session_buffer_bytes": 4096,
+        "session_max_seconds": 60,
+    }
+    _write_config(config_path, config)
+
+    loaded = load_config(config_path)
+
+    assert loaded["shell"]["max_sessions"] == 1
+    assert loaded["shell"]["session_buffer_bytes"] == 4096
+    assert loaded["shell"]["session_max_seconds"] == 60
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "match"),
+    [
+        ("max_sessions", 0, "shell.max_sessions must be greater than zero"),
+        ("max_sessions", "three", "shell.max_sessions must be an integer"),
+        ("session_buffer_bytes", 512, "shell.session_buffer_bytes must be at least 1024"),
+        ("session_buffer_bytes", -1, "shell.session_buffer_bytes must be greater than zero"),
+        ("session_max_seconds", 0, "shell.session_max_seconds must be greater than zero"),
+        ("session_max_seconds", True, "shell.session_max_seconds must be an integer"),
+    ],
+)
+def test_load_config_rejects_bad_shell_session_limits(
+    tmp_path: Path, key: str, value: object, match: str
+) -> None:
+    config_path = tmp_path / "config.yaml"
+    config = _base_config(api_key="plain-key")
+    config["shell"] = {key: value}
+    _write_config(config_path, config)
+
+    with pytest.raises(ConfigError, match=match):
+        load_config(config_path)
+
+
+def test_load_config_accepts_the_shell_sessions_toggle(tmp_path: Path) -> None:
+    """One toggle for four tools, and it is the only key that grants them."""
+    config_path = tmp_path / "config.yaml"
+    config = _base_config(api_key="plain-key")
+    config["tools"] = {"shell": True, "shell_sessions": True}
+    _write_config(config_path, config)
+
+    loaded = load_config(config_path)
+
+    assert loaded["tools"]["shell_sessions"] is True
+
+
+def test_load_config_warns_and_drops_per_session_tool_toggles(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """`tools.shell_start` is not config surface: it is an unknown tool name."""
+    config_path = tmp_path / "config.yaml"
+    config = _base_config(api_key="plain-key")
+    config["tools"] = {"shell_start": True, "shell_poll": True}
+    _write_config(config_path, config)
+
+    with caplog.at_level(logging.WARNING, logger="config"):
+        loaded = load_config(config_path)
+
+    assert "shell_start" not in loaded["tools"]
+    assert "shell_poll" not in loaded["tools"]
+    assert loaded["tools"]["shell_sessions"] is False
+    assert "Unknown tool name in config.tools" in caplog.text
+
+
 def test_load_config_normalizes_shell_env_denylist(tmp_path: Path) -> None:
     config_path = tmp_path / "config.yaml"
     config = _base_config(api_key="plain-key")
@@ -240,6 +324,7 @@ def test_load_config_sets_optional_defaults(tmp_path: Path) -> None:
         "list_dir": True,
         "file_write": True,
         "file_edit": True,
+        "shell_sessions": False,
         "spawn_subagent": False,
     }
     assert loaded["subagents"] == {
@@ -261,6 +346,9 @@ def test_load_config_sets_optional_defaults(tmp_path: Path) -> None:
         "env_passthrough": [],
         "env_denylist": ["*KEY*", "*TOKEN*", "*SECRET*", "*PASSWORD*", "AWS_*", "GOOGLE_*"],
         "max_output_chars": 8000,
+        "max_sessions": 3,
+        "session_buffer_bytes": 262144,
+        "session_max_seconds": 900,
     }
     assert loaded["web_fetch"] == {"max_response_bytes": 524288, "max_output_chars": 20000}
     assert loaded["skills"] == {"directory": "./skills", "max_file_chars": 20000}

@@ -135,12 +135,20 @@ tools:
   list_dir: true
   file_write: true
   file_edit: true
+  shell_sessions: false
   spawn_subagent: false
 ```
 
 Disabled tools are removed from the model-facing action surface. `spawn_subagent`
 is an orchestration capability rather than a normal tool; see
 [Subagents](#subagents).
+
+`shell_sessions` is one toggle for four tools — `shell_start`, `shell_poll`,
+`shell_write`, `shell_kill` — because they are four verbs on a single capability:
+running a command the agent does not wait for. It is off by default, and the four
+names are *not* config keys: writing `tools.shell_start: true` is reported as an
+unknown tool name and ignored, so the group toggle is the only way to grant them.
+See [Shell Sessions](#shell-sessions).
 
 The four file tools — `file_read`, `list_dir`, `file_write`, `file_edit` — all
 name paths, and every path they are given is checked against a root allowlist
@@ -273,6 +281,47 @@ the `done.files` export.
 > guest but read by no code. It is accepted for one more release — it logs a
 > warning and maps onto `shell.max_output_chars` when that key is unset — and
 > will then be removed. Move the value to `shell.max_output_chars`.
+
+## Shell Sessions
+
+`tools.shell_sessions` (off by default) adds four tools that run a command the
+agent does not wait for: `shell_start` returns a `session_id` and a `pid` at once,
+`shell_poll` reads whatever output the session produced since the last poll,
+`shell_write` sends it stdin, and `shell_kill` stops its process group. This is
+the tool group for a dev server, a full test run, or a program that prompts —
+everything the one-shot `shell` tool cannot host, because its `timeout_seconds`
+kills anything that outlives it and blocks the loop until it does.
+
+```yaml
+shell:
+  max_sessions: 3
+  session_buffer_bytes: 262144
+  session_max_seconds: 900
+```
+
+`max_sessions` counts only *running* sessions, so a finished one holds no slot and
+starting past the limit is an error observation naming it.
+`session_buffer_bytes` is the per-session cap on output nothing has read yet: past
+it the oldest bytes are dropped and counted in each poll's `dropped_bytes`, so a
+runaway process costs a bounded amount of memory and the model is told what it
+missed rather than being quietly lied to. It must be at least 1024 bytes.
+`session_max_seconds` is the wall-clock limit a watchdog enforces, which is what
+stops a forgotten server from running for the rest of the day.
+
+A poll returns at most `shell.max_output_chars` characters (overridable per call
+with `max_chars`, up to the same `100000` ceiling as `shell`). Output beyond that
+is *not* dropped: it stays buffered and `has_more` tells the model to poll again.
+`wait_seconds` lets a poll block for up to 30 seconds, returning the moment new
+output arrives or the command exits, so waiting is voluntary and bounded.
+`shell_poll` with no `session_id` lists every session with its id, pid, command
+and state — the cheap way to recover an id the model lost track of.
+
+Sessions are per-agent and per-task: each agent (a subagent included) owns its own
+set, so a child can never see or kill a parent's session, and every session is
+killed and forgotten at task start and on stop. Nothing survives a task.
+
+In Fire mode these three limits cross into the guest with the rest of the `shell`
+block, since that is where the sessions run.
 
 ## Web Search
 

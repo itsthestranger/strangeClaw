@@ -28,6 +28,12 @@ from agent.files import (
     shown_path,
 )
 from agent.llm_types import ToolCall
+from agent.shell_sessions import (
+    MAX_YIELD_SECONDS,
+    SessionManager,
+    SessionNotFound,
+    ShellSessionError,
+)
 from agent.truncate import truncate_head_tail
 
 LOGGER = logging.getLogger(__name__)
@@ -125,9 +131,48 @@ CAPABILITY_TOOL_NAMES: tuple[str, ...] = (
     "list_dir",
     "file_write",
     "file_edit",
+    "shell_start",
+    "shell_poll",
+    "shell_write",
+    "shell_kill",
 )
 
 _SPAWN_SUBAGENT_TOGGLE = "spawn_subagent"
+
+# The background-session tools, as one group. They are four verbs on one
+# capability -- running a command the agent does not wait for -- so they share a
+# single operator toggle, `tools.shell_sessions`, rather than four. There are no
+# per-tool config keys: `default_tool_toggles` does not offer them, so an
+# operator writing `tools.shell_start` is warned about an unknown tool name and
+# ignored. Per-tool booleans *are* honoured inside `Tools` because the configs
+# the runtime builds for itself use them -- subagent narrowing hands a child a
+# subset, and the Fire MMDS payload carries per-tool enablement -- but they are
+# not configuration surface.
+SHELL_SESSION_TOOL_NAMES: tuple[str, ...] = (
+    "shell_start",
+    "shell_poll",
+    "shell_write",
+    "shell_kill",
+)
+
+SHELL_SESSIONS_TOGGLE = "shell_sessions"
+
+# Background-session limits. `max_sessions` counts only *running* sessions, so a
+# finished one never holds a slot. `session_buffer_bytes` is the per-session cap
+# on undelivered output: past it the oldest bytes are dropped and counted, which
+# bounds what one runaway process costs. `session_max_seconds` is the wall-clock
+# limit the watchdog enforces, so a forgotten dev server cannot outlive the day.
+DEFAULT_SHELL_MAX_SESSIONS = 3
+DEFAULT_SHELL_SESSION_BUFFER_BYTES = 256 * 1024
+DEFAULT_SHELL_SESSION_MAX_SECONDS = 900
+# `SessionManager` refuses a smaller ring than this, so config validation and the
+# tool's own defaulting have to agree with it.
+MIN_SHELL_SESSION_BUFFER_BYTES = 1024
+
+# Cap on one `shell_write` payload. Stdin is for answering a prompt or sending a
+# line, not for delivering a file: a file goes through `file_write` or a
+# here-document in `shell`, both of which leave something on disk to inspect.
+_SHELL_WRITE_MAX_CHARS = 4096
 
 # The file tools, as one group: they share a `FilesConfig` and are enabled or
 # refused together, because a root allowlist the runtime could not build is not a
@@ -152,8 +197,14 @@ def default_tool_toggles() -> dict[str, bool]:
 
     Capability tools default on; the `spawn_subagent` orchestration capability
     defaults off (both it and `subagents.enabled` must be set to run children).
+    The four background-session tools default off behind one shared toggle,
+    `tools.shell_sessions`, and have no individual keys here -- which is what
+    makes an individual key an unknown tool name in config validation.
     """
-    toggles: dict[str, bool] = {name: True for name in CAPABILITY_TOOL_NAMES}
+    toggles: dict[str, bool] = {
+        name: True for name in CAPABILITY_TOOL_NAMES if name not in SHELL_SESSION_TOOL_NAMES
+    }
+    toggles[SHELL_SESSIONS_TOGGLE] = False
     toggles[_SPAWN_SUBAGENT_TOGGLE] = False
     return toggles
 
@@ -192,13 +243,30 @@ class Tools:
         self._task_label = "task0"
         self._shell_call_counter = 0
         self._web_fetch_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        # Built on first use, so a `Tools` that never starts a session owns no
+        # manager, no threads and no child processes.
+        self._sessions: SessionManager | None = None
         raw_tools = config.get("tools")
         if isinstance(raw_tools, dict):
             enabled: set[str] = {
-                name for name in CAPABILITY_TOOL_NAMES if bool(raw_tools.get(name, True))
+                name
+                for name in CAPABILITY_TOOL_NAMES
+                if name not in SHELL_SESSION_TOOL_NAMES and bool(raw_tools.get(name, True))
+            }
+            # One toggle, four tools: `tools.shell_sessions` decides all of them.
+            # A per-tool key wins over it when present, which is how a subagent
+            # child gets a narrowed subset and how the Fire MMDS payload carries
+            # the host's decision -- neither of those configs has the group key.
+            sessions_default = bool(raw_tools.get(SHELL_SESSIONS_TOGGLE, False))
+            enabled |= {
+                name
+                for name in SHELL_SESSION_TOOL_NAMES
+                if bool(raw_tools.get(name, sessions_default))
             }
         else:
-            enabled = set(CAPABILITY_TOOL_NAMES)
+            # No `tools` mapping at all: capability tools on, background sessions
+            # off. A default-off capability must not be enabled by an absent key.
+            enabled = set(CAPABILITY_TOOL_NAMES) - set(SHELL_SESSION_TOOL_NAMES)
 
         self._mode = _runtime_mode(config)
         self._files: FilesConfig | None
@@ -248,13 +316,33 @@ class Tools:
         The `web_fetch` cache is dropped for the same reason plus a freshness
         one: a new task asking for a URL wants the page as it is now, not the
         copy the previous task happened to read.
+
+        Background sessions go the same way, and for a stronger reason: a child
+        process is not just stale state, it is a live process holding a slot, a
+        port and a CPU. Killing and forgetting them here means the agent's
+        existing calls at task start and on stop are all the cleanup a session
+        gets -- no task ever inherits another task's children or session ids.
         """
         self._clear_spill_dir()
         self._web_fetch_cache.clear()
+        if self._sessions is not None:
+            self._sessions.reset()
         self._task_counter += 1
         label = _TASK_LABEL_UNSAFE.sub("-", task_id or "").strip("-")[:48]
         self._task_label = label or f"task{self._task_counter}"
         self._shell_call_counter = 0
+
+    def shutdown(self) -> None:
+        """Release process-level tool state: kill sessions, stop the watchdog.
+
+        `reset_task_state` already kills sessions at every task boundary, so this
+        is the belt to that braces: a caller tearing a `Tools` down for good (a
+        test, or a future host-side owner) can stop the watchdog thread too. The
+        agent loop does not need to call it, and after it no new session starts
+        under a watchdog, so it is teardown only.
+        """
+        if self._sessions is not None:
+            self._sessions.shutdown()
 
     def schema(self) -> list[dict[str, Any]]:
         """Return tool JSON Schemas for all enabled tools."""
@@ -275,6 +363,14 @@ class Tools:
             schemas.append(self._file_write_schema())
         if "file_edit" in self._enabled:
             schemas.append(self._file_edit_schema())
+        if "shell_start" in self._enabled:
+            schemas.append(self._shell_start_schema())
+        if "shell_poll" in self._enabled:
+            schemas.append(self._shell_poll_schema())
+        if "shell_write" in self._enabled:
+            schemas.append(self._shell_write_schema())
+        if "shell_kill" in self._enabled:
+            schemas.append(self._shell_kill_schema())
         return schemas
 
     def execute(self, tool_call: ToolCall) -> ToolResult:
@@ -315,6 +411,14 @@ class Tools:
             return self._execute_file_write(args)
         if tool_name == "file_edit":
             return self._execute_file_edit(args)
+        if tool_name == "shell_start":
+            return self._execute_shell_start(args)
+        if tool_name == "shell_poll":
+            return self._execute_shell_poll(args)
+        if tool_name == "shell_write":
+            return self._execute_shell_write(args)
+        if tool_name == "shell_kill":
+            return self._execute_shell_kill(args)
         return ToolResult(
             exit_code=1,
             stdout="",
@@ -1583,6 +1687,384 @@ class Tools:
         }
         return ToolResult(exit_code=0, stdout=wrap_external_data(observation), stderr="")
 
+    # --- Background sessions: shell_start, shell_poll, shell_write, shell_kill ---
+    #
+    # The one-shot `shell` tool kills anything that outlives `timeout_seconds`
+    # and blocks the loop until it does, which makes a dev server, a full test
+    # run or an interactive prompt impossible. These four put such a command in
+    # `agent/shell_sessions.py`'s `SessionManager` instead: the agent starts it,
+    # polls for new output when it chooses to wait, writes to its stdin, and
+    # kills it. Every session belongs to this `Tools` instance, so the manager is
+    # per-agent (a subagent builds its own `Tools`, hence its own manager and its
+    # own sessions) and dies with the task in `reset_task_state`.
+
+    def _session_manager(self) -> SessionManager:
+        """The lazily built session manager, using the configured limits.
+
+        Built here rather than in ``__init__`` so the common case -- an agent that
+        never starts a background session -- owns no manager at all. Every limit
+        is read defensively: the host validates them, but a Fire guest config
+        predating these keys simply omits them, and a manager that refused to be
+        built would take the whole tool group down with it.
+        """
+        if self._sessions is None:
+            self._sessions = SessionManager(
+                max_sessions=self._configured_max_sessions(),
+                buffer_bytes=self._configured_session_buffer_bytes(),
+                max_seconds=self._configured_session_max_seconds(),
+                env_builder=self._shell_env,
+            )
+        return self._sessions
+
+    def _configured_max_sessions(self) -> int:
+        return _positive_int(self._shell_config().get("max_sessions"), DEFAULT_SHELL_MAX_SESSIONS)
+
+    def _configured_session_buffer_bytes(self) -> int:
+        return max(
+            MIN_SHELL_SESSION_BUFFER_BYTES,
+            _positive_int(
+                self._shell_config().get("session_buffer_bytes"),
+                DEFAULT_SHELL_SESSION_BUFFER_BYTES,
+            ),
+        )
+
+    def _configured_session_max_seconds(self) -> float:
+        raw = self._shell_config().get("session_max_seconds")
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw <= 0:
+            return float(DEFAULT_SHELL_SESSION_MAX_SECONDS)
+        return float(raw)
+
+    def _shell_config(self) -> dict[str, Any]:
+        shell_cfg = self._config.get("shell")
+        return shell_cfg if isinstance(shell_cfg, dict) else {}
+
+    def _shell_start_schema(self) -> dict[str, Any]:
+        return {
+            "name": "shell_start",
+            "description": (
+                "Starts a bash command as a background session and returns at once. "
+                "stdout holds JSON between DATA markers: {session_id, pid}. Read its "
+                "output with shell_poll, send it stdin with shell_write, stop it with "
+                "shell_kill. Use this for a server, a long build or a program that "
+                "prompts; use shell for a command that finishes on its own. Sessions "
+                "are killed when the task ends."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The bash command to run in the background.",
+                    },
+                    "workdir": {
+                        "type": "string",
+                        "description": (
+                            "Existing directory to run the command in. "
+                            "Defaults to the agent's current directory."
+                        ),
+                    },
+                    "tty": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "Give the command a pseudo-terminal (default false), for "
+                            "programs that only prompt or page when attached to one. "
+                            "stdout and stderr are merged either way."
+                        ),
+                    },
+                },
+                "required": ["command"],
+                "additionalProperties": False,
+            },
+        }
+
+    def _shell_poll_schema(self) -> dict[str, Any]:
+        return {
+            "name": "shell_poll",
+            "description": (
+                "Reads output a background session produced since the last poll. stdout "
+                "holds JSON between DATA markers: {session_id, output, dropped_bytes, "
+                "exit_code, running, elapsed_seconds, has_more}; exit_code is null while "
+                "it runs, and while has_more there is more buffered output to read. Omit "
+                "session_id to list every session with its id, pid, command and state -- "
+                "that is how a forgotten session_id is recovered."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": ["string", "null"],
+                        "description": (
+                            "The session to read, from shell_start. Omit it (or pass "
+                            "null) to list all sessions instead of reading one."
+                        ),
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": _MAX_SHELL_MAX_OUTPUT_CHARS,
+                        "description": (
+                            "Character budget for this poll's output (default "
+                            "shell.max_output_chars). Output past it is not lost: it "
+                            "stays buffered for the next poll."
+                        ),
+                    },
+                    "wait_seconds": {
+                        "type": "number",
+                        "minimum": 0,
+                        "maximum": MAX_YIELD_SECONDS,
+                        "default": 0,
+                        "description": (
+                            "Block up to this long for new output or an exit, returning "
+                            f"the moment either happens (default 0, at most "
+                            f"{MAX_YIELD_SECONDS:.0f})."
+                        ),
+                    },
+                },
+                "required": [],
+                "additionalProperties": False,
+            },
+        }
+
+    def _shell_write_schema(self) -> dict[str, Any]:
+        return {
+            "name": "shell_write",
+            "description": (
+                "Sends text to a background session's stdin. stdout holds JSON between "
+                "DATA markers: {session_id, bytes_written}. Include the trailing newline "
+                "yourself -- a line-buffered program reads nothing without one -- then "
+                "read the answer with shell_poll. Writing to a session that has already "
+                "exited is an error."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "The session to write to, from shell_start.",
+                    },
+                    "input": {
+                        "type": "string",
+                        "description": (
+                            "Text to write to the session's stdin, at most "
+                            f"{_SHELL_WRITE_MAX_CHARS} characters. End it with a newline "
+                            "to submit a line."
+                        ),
+                    },
+                },
+                "required": ["session_id", "input"],
+                "additionalProperties": False,
+            },
+        }
+
+    def _shell_kill_schema(self) -> dict[str, Any]:
+        return {
+            "name": "shell_kill",
+            "description": (
+                "Stops a background session: SIGTERM to its process group, then SIGKILL "
+                "if it ignores that. stdout holds JSON between DATA markers: "
+                "{session_id, exit_code, running, elapsed_seconds}. A session that "
+                "already exited reports its original exit code. Killing frees one "
+                "session slot; output the session already produced can still be read "
+                "with shell_poll."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "The session to stop, from shell_start.",
+                    },
+                },
+                "required": ["session_id"],
+                "additionalProperties": False,
+            },
+        }
+
+    def _execute_shell_start(self, args: dict[str, Any]) -> ToolResult:
+        command = args.get("command")
+        if not isinstance(command, str) or not command.strip():
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr="shell_start.command must be a non-empty string.",
+            )
+        cwd, workdir_error = _resolve_workdir(args.get("workdir"), label="shell_start")
+        if workdir_error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=workdir_error)
+        tty = args.get("tty", False)
+        if tty is None:
+            tty = False
+        if not isinstance(tty, bool):
+            return ToolResult(exit_code=1, stdout="", stderr="shell_start.tty must be a boolean.")
+
+        manager = self._session_manager()
+        try:
+            session_id = manager.start(command, workdir=cwd, tty=tty)
+            info = manager.info(session_id)
+        except ShellSessionError as exc:
+            # Every failure the manager reports is actionable by the model (an
+            # empty command, the session limit, a spawn failure), so its own
+            # message is the observation.
+            return ToolResult(exit_code=1, stdout="", stderr=str(exc))
+
+        observation = {"session_id": session_id, "pid": info["pid"]}
+        return ToolResult(exit_code=0, stdout=wrap_external_data(observation), stderr="")
+
+    def _execute_shell_poll(self, args: dict[str, Any]) -> ToolResult:
+        limit, clamp_notice, limit_error = self._resolve_poll_max_chars(args.get("max_chars"))
+        if limit_error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=limit_error)
+        wait_seconds, wait_error = _resolve_wait_seconds(args.get("wait_seconds"))
+        if wait_error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=wait_error)
+
+        session_id = args.get("session_id")
+        if session_id is None:
+            # The listing is the cheap recovery path for a lost id, and it must
+            # not bring a manager into existence just to say "no sessions".
+            sessions = list(self._sessions.list()) if self._sessions is not None else []
+            listing = {"sessions": sessions}
+            return ToolResult(exit_code=0, stdout=wrap_external_data(listing), stderr="")
+        if not isinstance(session_id, str) or not session_id.strip():
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr="shell_poll.session_id must be a non-empty string, or omitted to list.",
+            )
+
+        manager = self._session_manager()
+        try:
+            polled = manager.poll(session_id.strip(), yield_seconds=wait_seconds, max_chars=limit)
+            info = manager.info(session_id.strip())
+        except SessionNotFound as exc:
+            return ToolResult(exit_code=1, stdout="", stderr=_session_not_found(exc))
+        except ShellSessionError as exc:
+            return ToolResult(exit_code=1, stdout="", stderr=str(exc))
+
+        # The same head+tail cut and the same operator-facing budget as `shell`.
+        # Unlike `shell` it is a ceiling rather than a routine event: the manager
+        # hands over at most `limit` characters and holds the rest for the next
+        # poll, so a session's output is paged, never silently dropped in the
+        # middle. `has_more` is what tells the model to poll again.
+        shown = truncate_head_tail(str(polled["new_output"]), max_chars=limit).text
+        unread = int(info["buffered_bytes"]) + int(info["pending_chars"])
+        observation = {
+            "session_id": session_id.strip(),
+            "output": shown,
+            "dropped_bytes": polled["dropped_bytes"],
+            "exit_code": polled["exit_code"],
+            "running": polled["exit_code"] is None,
+            "elapsed_seconds": polled["elapsed_seconds"],
+            "has_more": unread > 0,
+        }
+        return ToolResult(
+            exit_code=0,
+            stdout=wrap_external_data(observation),
+            stderr=clamp_notice or "",
+        )
+
+    def _execute_shell_write(self, args: dict[str, Any]) -> ToolResult:
+        session_id = args.get("session_id")
+        if not isinstance(session_id, str) or not session_id.strip():
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr="shell_write.session_id must be a non-empty string.",
+            )
+        text = args.get("input")
+        if not isinstance(text, str):
+            return ToolResult(exit_code=1, stdout="", stderr="shell_write.input must be a string.")
+        if len(text) > _SHELL_WRITE_MAX_CHARS:
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr=(
+                    f"shell_write.input is {len(text)} characters, over the "
+                    f"{_SHELL_WRITE_MAX_CHARS} limit. Write a file with file_write and have "
+                    "the session read that instead."
+                ),
+            )
+
+        manager = self._session_manager()
+        try:
+            written = manager.write(session_id.strip(), text)
+        except SessionNotFound as exc:
+            return ToolResult(exit_code=1, stdout="", stderr=_session_not_found(exc))
+        except ShellSessionError as exc:
+            return ToolResult(exit_code=1, stdout="", stderr=str(exc))
+
+        observation = {"session_id": session_id.strip(), "bytes_written": written}
+        return ToolResult(exit_code=0, stdout=wrap_external_data(observation), stderr="")
+
+    def _execute_shell_kill(self, args: dict[str, Any]) -> ToolResult:
+        session_id = args.get("session_id")
+        if not isinstance(session_id, str) or not session_id.strip():
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr="shell_kill.session_id must be a non-empty string.",
+            )
+
+        manager = self._session_manager()
+        try:
+            exit_code = manager.kill(session_id.strip())
+            info = manager.info(session_id.strip())
+        except SessionNotFound as exc:
+            return ToolResult(exit_code=1, stdout="", stderr=_session_not_found(exc))
+        except ShellSessionError as exc:
+            return ToolResult(exit_code=1, stdout="", stderr=str(exc))
+
+        observation = {
+            "session_id": session_id.strip(),
+            "exit_code": exit_code,
+            "running": bool(info["running"]),
+            "elapsed_seconds": info["elapsed_seconds"],
+        }
+        return ToolResult(exit_code=0, stdout=wrap_external_data(observation), stderr="")
+
+    def _resolve_poll_max_chars(self, raw: Any) -> tuple[int, str | None, str | None]:
+        """Resolve one poll's output budget: ``(limit, clamp notice, error)``.
+
+        The same default and the same hard ceiling as `shell`, so both tools
+        answer to one operator-facing number.
+        """
+        if raw is None:
+            return self._configured_max_output_chars(), None, None
+        if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+            return (
+                0,
+                None,
+                "shell_poll.max_chars must be an integer between 1 and "
+                f"{_MAX_SHELL_MAX_OUTPUT_CHARS}.",
+            )
+        if raw > _MAX_SHELL_MAX_OUTPUT_CHARS:
+            notice = (
+                f"[Requested max_chars={raw} exceeds the {_MAX_SHELL_MAX_OUTPUT_CHARS} "
+                f"ceiling; clamped to {_MAX_SHELL_MAX_OUTPUT_CHARS}.]"
+            )
+            return _MAX_SHELL_MAX_OUTPUT_CHARS, notice, None
+        return raw, None, None
+
+
+def _resolve_wait_seconds(raw: Any) -> tuple[float, str | None]:
+    """Validate `shell_poll.wait_seconds`, clamping to the manager's ceiling.
+
+    Waiting is the agent's own choice, so asking for too much is not an error;
+    it is silently held to `MAX_YIELD_SECONDS` because a poll must never hold the
+    loop long enough to look like a hang.
+    """
+    if raw is None:
+        return 0.0, None
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)) or raw < 0:
+        return 0.0, "shell_poll.wait_seconds must be a number greater than or equal to zero."
+    return min(float(raw), MAX_YIELD_SECONDS), None
+
+
+def _session_not_found(exc: SessionNotFound) -> str:
+    """The manager's message plus the recovery move the model can make."""
+    return f"{exc} Call shell_poll with no session_id to list the sessions that exist."
+
 
 def _runtime_mode(config: dict[str, Any]) -> str:
     """Decide which mode's file-tool defaults apply, from the config `Tools` gets.
@@ -1784,19 +2266,23 @@ def _io_error(label: str, user_path: str, exc: OSError) -> str:
     return f"{label} failed on {_shown(user_path)}: {detail}"
 
 
-def _resolve_workdir(raw: Any) -> tuple[str | None, str | None]:
-    """Validate the `workdir` argument, returning ``(cwd, error)``."""
+def _resolve_workdir(raw: Any, *, label: str = "shell") -> tuple[str | None, str | None]:
+    """Validate the `workdir` argument, returning ``(cwd, error)``.
+
+    ``label`` names the tool in the error message, so `shell_start` reports its
+    own argument rather than `shell`'s.
+    """
     if raw is None:
         return None, None
     if not isinstance(raw, str) or not raw.strip():
-        return None, "shell.workdir must be a non-empty string when provided."
+        return None, f"{label}.workdir must be a non-empty string when provided."
     candidate = Path(raw.strip()).expanduser()
     try:
         resolved = candidate.resolve(strict=True)
     except OSError:
-        return None, f"shell.workdir does not exist: {raw}"
+        return None, f"{label}.workdir does not exist: {raw}"
     if not resolved.is_dir():
-        return None, f"shell.workdir is not a directory: {raw}"
+        return None, f"{label}.workdir is not a directory: {raw}"
     return str(resolved), None
 
 

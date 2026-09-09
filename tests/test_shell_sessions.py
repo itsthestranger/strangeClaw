@@ -169,6 +169,57 @@ def test_list_reports_running_and_finished_sessions(manager: SessionManager) -> 
     assert entries[running]["elapsed_seconds"] >= 0.0
 
 
+def test_info_describes_one_session_in_the_list_shape(manager: SessionManager) -> None:
+    session_id = manager.start("sleep 30")
+
+    info = manager.info(session_id)
+
+    assert info == next(e for e in manager.list() if e["session_id"] == session_id)
+    assert info["pending_chars"] == 0
+    with pytest.raises(SessionNotFound):
+        manager.info("deadbe")
+
+
+def test_pending_chars_reports_what_a_budgeted_poll_left_behind(manager: SessionManager) -> None:
+    session_id = manager.start("printf 'abcdefghij'")
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline:
+        if manager.poll(session_id, yield_seconds=0.5, max_chars=4)["new_output"]:
+            break
+
+    info = manager.info(session_id)
+    # Whatever decoded past the 4-character budget is held for the next poll, so
+    # a caller can tell there is more to read without polling again.
+    assert info["pending_chars"] + info["buffered_bytes"] > 0
+
+
+def test_reset_kills_and_forgets_every_session(manager: SessionManager) -> None:
+    """The task-boundary operation: nothing survives, not even the id."""
+    session_id = manager.start("sleep 60")
+    pid = int(manager.info(session_id)["pid"])
+
+    running = manager.reset()
+
+    assert running == 1
+    assert manager.list() == []
+    with pytest.raises(SessionNotFound):
+        manager.poll(session_id, yield_seconds=0.0)
+    with pytest.raises(ChildProcessError):
+        os.waitpid(pid, os.WNOHANG)
+
+
+def test_reset_leaves_the_manager_usable(manager: SessionManager) -> None:
+    manager.start("sleep 60")
+    manager.reset()
+
+    session_id = manager.start("echo after-reset")
+
+    output, exit_code = _drain(manager, session_id)
+    assert "after-reset" in output
+    assert exit_code == 0
+
+
 def test_write_to_a_finished_session_raises(manager: SessionManager) -> None:
     session_id = manager.start("exit 0")
     _drain(manager, session_id)

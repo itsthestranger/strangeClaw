@@ -23,7 +23,15 @@ from agent.files import (
     MAX_READ_CHARS_CEILING,
 )
 from agent.protocol import decode_event, encode_event
-from agent.tools import CAPABILITY_TOOL_NAMES, FILE_TOOL_NAMES, Tools
+from agent.tools import (
+    CAPABILITY_TOOL_NAMES,
+    DEFAULT_SHELL_MAX_SESSIONS,
+    DEFAULT_SHELL_SESSION_BUFFER_BYTES,
+    DEFAULT_SHELL_SESSION_MAX_SECONDS,
+    FILE_TOOL_NAMES,
+    SHELL_SESSION_TOOL_NAMES,
+    Tools,
+)
 from agent.transport import DEFAULT_MAX_FRAME_BYTES, derive_max_frame_bytes
 from sandbox.fire import (
     DEFAULT_BOOT_ARGS,
@@ -3018,6 +3026,11 @@ def test_mmds_sanitizer_forwards_the_file_tool_toggles() -> None:
         "list_dir": True,
         "file_write": False,
         "file_edit": False,
+        # The session tools follow their group toggle, which is absent here.
+        "shell_start": False,
+        "shell_poll": False,
+        "shell_write": False,
+        "shell_kill": False,
         "spawn_subagent": False,
     }
 
@@ -3038,7 +3051,8 @@ def test_guest_tools_honour_the_toggles_that_crossed_via_mmds() -> None:
 
     assert guest_tools.list_enabled() == ["file_read"]
     assert {item["name"] for item in guest_tools.schema()} == {"file_read"}
-    # The guest config carries no `mode` key, so the conservative Fire roots apply.
+    # No `files` section was configured, so the guest applies its own fixed mount
+    # points rather than anything derived from the host.
     files = guest_tools.files_config
     assert files is not None
     assert [str(root) for root in files.allowed_roots] == list(FIRE_DEFAULT_ROOTS)
@@ -3170,3 +3184,109 @@ def test_mmds_sanitizer_defaults_file_tools_on_when_tools_is_absent() -> None:
 
     for name in FILE_TOOL_NAMES:
         assert sanitized["tools"][name] is True
+
+
+# --- background sessions: one toggle and three limits crossing MMDS ---
+
+
+def _session_agent_config(**tools: Any) -> dict[str, Any]:
+    agent_config = _agent_config(
+        model="openai/gpt-4.1-mini",
+        api_key="sk-host",
+        max_tokens=1024,
+        temperature=0.2,
+    )
+    agent_config["tools"] = {name: False for name in CAPABILITY_TOOL_NAMES if name != "shell"}
+    agent_config["tools"]["shell"] = True
+    agent_config["tools"].update(tools)
+    return agent_config
+
+
+def test_mmds_sanitizer_resolves_session_tools_from_the_group_toggle() -> None:
+    """The four tools default *off*, so the whitelist's default-on rule must not win."""
+    enabled = _sanitize_agent_config_for_mmds(_session_agent_config(shell_sessions=True))
+    disabled = _sanitize_agent_config_for_mmds(_session_agent_config(shell_sessions=False))
+    absent = _sanitize_agent_config_for_mmds(_session_agent_config())
+
+    for name in SHELL_SESSION_TOOL_NAMES:
+        assert enabled["tools"][name] is True
+        assert disabled["tools"][name] is False
+        assert absent["tools"][name] is False
+
+
+def test_mmds_sanitizer_ignores_per_tool_session_keys_from_the_host() -> None:
+    """Only the group toggle decides: a stray per-tool key cannot widen the guest."""
+    sanitized = _sanitize_agent_config_for_mmds(
+        _session_agent_config(shell_sessions=False, shell_start=True)
+    )
+
+    assert sanitized["tools"]["shell_start"] is False
+
+
+def test_mmds_sanitizer_forwards_the_session_limits() -> None:
+    agent_config = _session_agent_config(shell_sessions=True)
+    agent_config["shell"] = {
+        "max_sessions": 5,
+        "session_buffer_bytes": 8192,
+        "session_max_seconds": 60,
+    }
+
+    sanitized = _sanitize_agent_config_for_mmds(agent_config)
+
+    assert sanitized["shell"]["max_sessions"] == 5
+    assert sanitized["shell"]["session_buffer_bytes"] == 8192
+    assert sanitized["shell"]["session_max_seconds"] == 60
+
+
+def test_mmds_sanitizer_defaults_unusable_session_limits() -> None:
+    agent_config = _session_agent_config(shell_sessions=True)
+    agent_config["shell"] = {
+        "max_sessions": 0,
+        "session_buffer_bytes": 16,
+        "session_max_seconds": "soon",
+    }
+
+    sanitized = _sanitize_agent_config_for_mmds(agent_config)
+
+    assert sanitized["shell"]["max_sessions"] == DEFAULT_SHELL_MAX_SESSIONS
+    assert sanitized["shell"]["session_buffer_bytes"] == DEFAULT_SHELL_SESSION_BUFFER_BYTES
+    assert sanitized["shell"]["session_max_seconds"] == DEFAULT_SHELL_SESSION_MAX_SECONDS
+
+
+def test_guest_tools_round_trip_the_session_toggle_and_limits() -> None:
+    """What the sanitizer forwards is what the guest `Tools` enables and uses."""
+    agent_config = _session_agent_config(shell_sessions=True)
+    agent_config["shell"] = {"max_sessions": 2, "session_max_seconds": 30}
+
+    sanitized = _sanitize_agent_config_for_mmds(agent_config)
+    guest_tools = Tools(config=dict(sanitized))
+    try:
+        enabled = guest_tools.list_enabled()
+        for name in SHELL_SESSION_TOOL_NAMES:
+            assert name in enabled
+        assert {item["name"] for item in guest_tools.schema()} >= set(SHELL_SESSION_TOOL_NAMES)
+        assert guest_tools._configured_max_sessions() == 2
+        assert guest_tools._configured_session_max_seconds() == 30.0
+    finally:
+        guest_tools.shutdown()
+
+
+def test_guest_tools_have_no_session_tools_when_the_toggle_is_off() -> None:
+    sanitized = _sanitize_agent_config_for_mmds(_session_agent_config(shell_sessions=False))
+
+    guest_tools = Tools(config=dict(sanitized))
+
+    assert set(guest_tools.list_enabled()).isdisjoint(SHELL_SESSION_TOOL_NAMES)
+    assert {item["name"] for item in guest_tools.schema()}.isdisjoint(SHELL_SESSION_TOOL_NAMES)
+
+
+def test_llm_config_fallback_template_carries_the_session_limits() -> None:
+    """The template path never reaches the sanitizer, so it must default too."""
+    template = _coerce_agent_config_template(
+        llm_config={"model": "m", "api_key": "k"}, agent_config=None
+    )
+
+    assert template["shell"]["max_sessions"] == DEFAULT_SHELL_MAX_SESSIONS
+    assert template["shell"]["session_buffer_bytes"] == DEFAULT_SHELL_SESSION_BUFFER_BYTES
+    assert template["shell"]["session_max_seconds"] == DEFAULT_SHELL_SESSION_MAX_SECONDS
+    assert template["tools"]["shell_sessions"] is False
