@@ -131,12 +131,26 @@ tools:
   web_search: true
   web_fetch: true
   http_request: true
+  file_read: true
+  list_dir: true
+  file_write: true
+  file_edit: true
   spawn_subagent: false
 ```
 
 Disabled tools are removed from the model-facing action surface. `spawn_subagent`
 is an orchestration capability rather than a normal tool; see
 [Subagents](#subagents).
+
+The four file tools — `file_read`, `list_dir`, `file_write`, `file_edit` — all
+name paths, and every path they are given is checked against a root allowlist
+before anything is opened. Paths must be absolute, with no `..` segment and no
+leading `~`; anything outside the roots is refused with a message that quotes
+only the string the model supplied, never the resolved host path. `file_write`
+and `file_edit` additionally refuse to write through a symlink. If the root
+allowlist cannot be built, all four tools are removed from the action surface and
+the reason is logged — a misconfigured root never silently widens or narrows what
+the agent may touch.
 
 ## Shell Environment
 

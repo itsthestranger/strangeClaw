@@ -132,8 +132,44 @@ runtime and can be enabled or disabled in config:
 - `web_fetch`: fetch a public URL via the host broker. Low risk.
 - `http_request`: make structured HTTP/API calls via the host broker. Medium
   risk.
+- `file_read`: read a window of a text file inside the allowed roots. Low risk.
+- `list_dir`: list a directory inside the allowed roots, up to three levels
+  deep. Low risk.
+- `file_write`: create, overwrite, or append a whole file inside the allowed
+  roots. Medium risk.
+- `file_edit`: replace one exact substring in a file inside the allowed roots.
+  Medium risk.
 
 Disabled tools are removed from the model's action surface.
+
+The four file tools share one permission boundary, `agent/files.py`'s
+`PathPolicy`: a root allowlist that every model-authored path is checked against
+before anything is opened. Absolute POSIX paths only, no `..` segments, no `~`
+expansion, no unicode normalisation, and containment is decided before existence
+so a path outside the roots is refused as outside rather than as "not found" —
+which would otherwise answer "does this file exist?" for arbitrary host paths. A
+refusal quotes only the string the model supplied.
+
+Reads and writes are separate policy methods because they are separate threat
+models. A write also requires the parent directory to resolve inside a root and
+refuses a path that crosses a symlink pointing out of the roots; the tools refuse
+a final component that is itself a symlink, so a write never lands on a file the
+model did not name. `file_write` and `file_edit` write bytes into a temporary
+file in the target's own directory and `os.replace` it over the target, so a
+crash mid-write leaves the previous file intact, or no file at all for a new
+path — never a half-written one. Neither tool returns content back, only byte
+counts, and neither performs newline translation, so CRLF files survive a
+round trip.
+
+The mode's defaults decide the roots. Fire uses fixed guest mount points
+(`/output`, `/workspace`, `/tmp/strangeclaw-work`); Yolo, which has no filesystem
+isolation, derives a narrow pair from the caller's working directory and the
+session outputs directory, and refuses to default to `$HOME`. `Tools` reads
+`mode: yolo` from the config it is handed to tell the two apart: the Fire guest
+config is the sanitized MMDS payload and carries no `mode` key, so anything that
+is not explicitly Yolo gets the conservative Fire defaults. A root allowlist that
+cannot be built removes all four tools from the action surface rather than
+falling back to a wider or narrower one.
 
 The `shell` tool builds its child environment from an explicit allowlist
 (`PATH`, `HOME`, `LANG`, `TERM`, `TZ`, plus `shell.env_passthrough`) instead of

@@ -4,18 +4,33 @@ from __future__ import annotations
 
 import fnmatch
 import json
+import logging
 import os
 import re
+import stat as stat_module
 import subprocess
+import tempfile
 from collections import OrderedDict
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from agent import textextract
 from agent.broker_client import BrokerClient, HostServiceError
+from agent.files import (
+    BINARY_SNIFF_BYTES,
+    MAX_READ_CHARS_CEILING,
+    FilesConfig,
+    FilesConfigError,
+    PathPolicyError,
+    _shown,
+    is_probably_binary,
+    read_chunk,
+)
 from agent.llm_types import ToolCall
 from agent.truncate import truncate_head_tail
+
+LOGGER = logging.getLogger(__name__)
 
 _DEFAULT_SHELL_TIMEOUT_SECONDS = 60.0
 _HTTP_REQUEST_ALLOWED_METHODS = {"GET", "POST", "PUT", "DELETE", "PATCH"}
@@ -97,9 +112,35 @@ SHELL_ENV_ALLOWLIST: tuple[str, ...] = ("PATH", "HOME", "LANG", "TERM", "TZ")
 # `spawn_subagent` is an agent-dispatched orchestration capability, not a `Tools`
 # method, so it is intentionally excluded here and layered on by callers that
 # expose the config toggle (see `default_tool_toggles`).
-CAPABILITY_TOOL_NAMES: tuple[str, ...] = ("shell", "web_search", "web_fetch", "http_request")
+CAPABILITY_TOOL_NAMES: tuple[str, ...] = (
+    "shell",
+    "web_search",
+    "web_fetch",
+    "http_request",
+    "file_read",
+    "list_dir",
+    "file_write",
+    "file_edit",
+)
 
 _SPAWN_SUBAGENT_TOGGLE = "spawn_subagent"
+
+# The file tools, as one group: they share a `FilesConfig` and are enabled or
+# refused together, because a root allowlist the runtime could not build is not a
+# condition one of them can meaningfully survive.
+FILE_TOOL_NAMES: tuple[str, ...] = ("file_read", "list_dir", "file_write", "file_edit")
+
+# `list_dir` recursion. One level is the default because a listing is a lookup,
+# not a survey; three is the ceiling because a deeper walk is a `shell` `find`
+# with a filter, not an observation that should fit in a context window.
+DEFAULT_LIST_DIR_DEPTH = 1
+MAX_LIST_DIR_DEPTH = 3
+
+_FILE_WRITE_MODES = ("create", "overwrite", "append")
+
+# Temporary-file prefix for the write-and-replace dance. Named so a leftover from
+# a crashed process is recognisable as ours rather than mistaken for a real file.
+_ATOMIC_WRITE_PREFIX = ".strangeclaw-write-"
 
 
 def default_tool_toggles() -> dict[str, bool]:
@@ -154,11 +195,45 @@ class Tools:
             }
         else:
             enabled = set(CAPABILITY_TOOL_NAMES)
+
+        self._mode = _runtime_mode(config)
+        self._files: FilesConfig | None
+        self._files_error: str | None
+        try:
+            self._files = FilesConfig.from_config(
+                config,
+                self._mode,
+                session_outputs_dir=self._output_dir,
+            )
+            self._files_error = None
+        except FilesConfigError as exc:
+            # A root allowlist the runtime cannot build must not fall back to a
+            # wider one, and it must not fall back to a *narrower* one either:
+            # either would be a silent reinterpretation of the operator's
+            # intent. So the file tools drop out of the action surface entirely
+            # and the reason is logged for the operator, while every other tool
+            # keeps working. `execute` still carries the message in case a
+            # caller reaches a file tool by some other route.
+            self._files = None
+            self._files_error = str(exc)
+            enabled -= set(FILE_TOOL_NAMES)
+            LOGGER.error(
+                "File tools disabled: the files config is invalid (%s). "
+                "Fix files.allowed_roots to re-enable file_read, list_dir, "
+                "file_write and file_edit.",
+                exc,
+            )
+
         self._enabled = enabled
 
     def list_enabled(self) -> list[str]:
         """Return enabled tool names."""
         return sorted(self._enabled)
+
+    @property
+    def files_config(self) -> FilesConfig | None:
+        """The resolved file-tool settings, or ``None`` when they are unusable."""
+        return self._files
 
     def reset_task_state(self, task_id: str | None = None) -> None:
         """Drop per-task tool state: spilled output, numbering, fetched pages.
@@ -188,6 +263,14 @@ class Tools:
             schemas.append(self._web_fetch_schema())
         if "http_request" in self._enabled:
             schemas.append(self._http_request_schema())
+        if "file_read" in self._enabled:
+            schemas.append(self._file_read_schema())
+        if "list_dir" in self._enabled:
+            schemas.append(self._list_dir_schema())
+        if "file_write" in self._enabled:
+            schemas.append(self._file_write_schema())
+        if "file_edit" in self._enabled:
+            schemas.append(self._file_edit_schema())
         return schemas
 
     def execute(self, tool_call: ToolCall) -> ToolResult:
@@ -220,6 +303,14 @@ class Tools:
             return self._execute_web_fetch(args)
         if tool_name == "http_request":
             return self._execute_http_request(args)
+        if tool_name == "file_read":
+            return self._execute_file_read(args)
+        if tool_name == "list_dir":
+            return self._execute_list_dir(args)
+        if tool_name == "file_write":
+            return self._execute_file_write(args)
+        if tool_name == "file_edit":
+            return self._execute_file_edit(args)
         return ToolResult(
             exit_code=1,
             stdout="",
@@ -971,6 +1062,722 @@ class Tools:
         if max_results <= 0:
             return None
         return max_results
+
+    # --- File tools: file_read, list_dir, file_write, file_edit ---
+    #
+    # All four funnel their `path` argument through `PathPolicy` before touching
+    # the disk, and all four report refusals as `exit_code=1` with the policy's
+    # own message, which quotes the string the model supplied and never a
+    # resolved host path. Successful observations echo the supplied path back for
+    # the same reason: the model can hand it straight to the next call, and the
+    # runtime never volunteers the host layout behind it.
+
+    def _files_or_error(self, label: str) -> FilesConfig | ToolResult:
+        """Return the file settings, or the failure to report instead.
+
+        Unreachable through `execute` when the config is broken (the tools are
+        removed from `_enabled` at construction), but it is what narrows
+        ``FilesConfig | None`` for every caller and it keeps a direct call from
+        touching the filesystem with no policy behind it.
+        """
+        if self._files is None:
+            reason = self._files_error or "the files configuration is invalid."
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr=f"{label} is unavailable: {reason}",
+            )
+        return self._files
+
+    def _file_read_schema(self) -> dict[str, Any]:
+        return {
+            "name": "file_read",
+            "description": (
+                "Reads a UTF-8 text file inside the allowed roots. stdout holds JSON "
+                "between DATA markers: {path, offset, chars_returned, total_chars, "
+                "has_more, content}. While has_more, read on with offset + "
+                "chars_returned. A binary file returns {path, binary, size_bytes} and no "
+                "content. Paths must be absolute, with no '..' or '~'; a path outside the "
+                "roots is refused. Use list_dir for a directory."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": (
+                            "Absolute path of the file to read, inside the allowed roots."
+                        ),
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 0,
+                        "description": (
+                            "Character offset to start reading at (default 0). Page "
+                            "with the previous response's offset + chars_returned."
+                        ),
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_READ_CHARS_CEILING,
+                        "description": (
+                            "Maximum characters to return. Defaults to the configured "
+                            f"files.max_read_chars and is clamped to {MAX_READ_CHARS_CEILING}."
+                        ),
+                    },
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        }
+
+    def _list_dir_schema(self) -> dict[str, Any]:
+        return {
+            "name": "list_dir",
+            "description": (
+                "Lists a directory inside the allowed roots. stdout holds JSON between "
+                "DATA markers: {path, depth, entry_count, truncated, entries}, where "
+                "each entry is {path, type, size_bytes} and type is file, dir or "
+                "symlink. Entries are sorted by path; truncated means max_entries was "
+                "reached. Symlinks are reported, never followed. Paths must be "
+                "absolute, with no '..' or '~'."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": (
+                            "Absolute path of the directory to list, inside the allowed roots."
+                        ),
+                    },
+                    "depth": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_LIST_DIR_DEPTH,
+                        "default": DEFAULT_LIST_DIR_DEPTH,
+                        "description": (
+                            "How many directory levels to descend: 1 (default) lists "
+                            f"only this directory, up to {MAX_LIST_DIR_DEPTH}."
+                        ),
+                    },
+                    "max_entries": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": (
+                            "Maximum entries to return before reporting truncated. "
+                            "Defaults to, and is clamped to, files.max_list_entries."
+                        ),
+                    },
+                    "include_hidden": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "Include entries whose name starts with a dot (default false)."
+                        ),
+                    },
+                },
+                "required": ["path"],
+                "additionalProperties": False,
+            },
+        }
+
+    def _file_write_schema(self) -> dict[str, Any]:
+        return {
+            "name": "file_write",
+            "description": (
+                "Writes a whole text file inside the allowed roots, atomically. stdout "
+                "holds JSON between DATA markers: {path, mode, bytes_written, "
+                "total_bytes, created} — byte counts only, never the content back. "
+                "mode create (default) fails if the path exists, overwrite replaces it, "
+                "append adds to the end. Missing parent directories are created. "
+                "Writing through an existing symlink is refused. Use file_edit to "
+                "change part of a file."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": (
+                            "Absolute path of the file to write, inside the allowed roots."
+                        ),
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": (
+                            "The text to write, UTF-8. Line endings are written exactly "
+                            "as given. Capped at the configured files.max_write_bytes."
+                        ),
+                    },
+                    "mode": {
+                        "type": "string",
+                        "enum": list(_FILE_WRITE_MODES),
+                        "default": "create",
+                        "description": (
+                            "'create' (default) refuses to touch an existing file, "
+                            "'overwrite' replaces its whole content, 'append' adds to "
+                            "the end."
+                        ),
+                    },
+                },
+                "required": ["path", "content"],
+                "additionalProperties": False,
+            },
+        }
+
+    def _file_edit_schema(self) -> dict[str, Any]:
+        return {
+            "name": "file_edit",
+            "description": (
+                "Replaces one exact substring in an existing text file, atomically. "
+                "old_str must appear exactly once: zero matches and two or more "
+                "matches are both errors, so include surrounding lines until the "
+                "snippet is unique. stdout holds JSON between DATA markers: {path, "
+                "replaced, line, bytes_written} — byte counts only, never the content "
+                "back. Line endings outside old_str are left untouched."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": (
+                            "Absolute path of the existing file to edit, inside the allowed roots."
+                        ),
+                    },
+                    "old_str": {
+                        "type": "string",
+                        "description": (
+                            "The exact text to replace, including indentation and line "
+                            "breaks. Must occur exactly once in the file."
+                        ),
+                    },
+                    "new_str": {
+                        "type": "string",
+                        "description": (
+                            "The replacement text. Empty deletes old_str from the file."
+                        ),
+                    },
+                },
+                "required": ["path", "old_str", "new_str"],
+                "additionalProperties": False,
+            },
+        }
+
+    def _execute_file_read(self, args: dict[str, Any]) -> ToolResult:
+        files = self._files_or_error("file_read")
+        if isinstance(files, ToolResult):
+            return files
+
+        user_path, error = _require_path("file_read", args.get("path"))
+        if error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=error)
+        offset, error = _require_non_negative_int("file_read.offset", args.get("offset"))
+        if error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=error)
+        requested, error = _resolve_read_max_chars(args.get("max_chars"))
+        if error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=error)
+        max_chars = files.clamp_read_chars(requested)
+
+        resolved = files.policy.resolve_for_read(user_path)
+        if isinstance(resolved, PathPolicyError):
+            return ToolResult(exit_code=1, stdout="", stderr=resolved.message)
+        if os.path.isdir(resolved):
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr=f"file_read.path is a directory; use list_dir: {_shown(user_path)}",
+            )
+
+        try:
+            with open(resolved, "rb") as handle:
+                head = handle.read(BINARY_SNIFF_BYTES)
+            if is_probably_binary(head):
+                # A binary file gets a successful, contentless observation: the
+                # model asked a legitimate question ("what is in this file?") and
+                # "it is 4 MiB of binary" is the honest answer, not an error.
+                binary: dict[str, Any] = {
+                    "path": user_path,
+                    "binary": True,
+                    "size_bytes": os.path.getsize(resolved),
+                }
+                return ToolResult(exit_code=0, stdout=wrap_external_data(binary), stderr="")
+            chunk = read_chunk(resolved, offset, max_chars)
+        except OSError as exc:
+            return ToolResult(exit_code=1, stdout="", stderr=_io_error("file_read", user_path, exc))
+
+        observation: dict[str, Any] = {
+            "path": user_path,
+            "offset": offset,
+            "chars_returned": len(chunk.chunk),
+            "total_chars": chunk.total_chars,
+            "has_more": chunk.has_more,
+            "content": chunk.chunk,
+        }
+        return ToolResult(exit_code=0, stdout=wrap_external_data(observation), stderr="")
+
+    def _execute_list_dir(self, args: dict[str, Any]) -> ToolResult:
+        files = self._files_or_error("list_dir")
+        if isinstance(files, ToolResult):
+            return files
+
+        user_path, error = _require_path("list_dir", args.get("path"))
+        if error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=error)
+        depth, error = _resolve_list_depth(args.get("depth"))
+        if error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=error)
+        max_entries, error = _resolve_max_entries(args.get("max_entries"), files.max_list_entries)
+        if error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=error)
+        include_hidden = args.get("include_hidden", False)
+        if include_hidden is None:
+            include_hidden = False
+        if not isinstance(include_hidden, bool):
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr="list_dir.include_hidden must be a boolean.",
+            )
+
+        resolved = files.policy.resolve_for_read(user_path)
+        if isinstance(resolved, PathPolicyError):
+            return ToolResult(exit_code=1, stdout="", stderr=resolved.message)
+        if not os.path.isdir(resolved):
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr=f"list_dir.path is not a directory: {_shown(user_path)}",
+            )
+
+        try:
+            entries, truncated = _walk_dir(
+                resolved,
+                PurePosixPath(user_path),
+                depth=depth,
+                max_entries=max_entries,
+                include_hidden=include_hidden,
+            )
+        except OSError as exc:
+            return ToolResult(exit_code=1, stdout="", stderr=_io_error("list_dir", user_path, exc))
+
+        observation = {
+            "path": user_path,
+            "depth": depth,
+            "entry_count": len(entries),
+            "truncated": truncated,
+            "entries": entries,
+        }
+        return ToolResult(exit_code=0, stdout=wrap_external_data(observation), stderr="")
+
+    def _execute_file_write(self, args: dict[str, Any]) -> ToolResult:
+        files = self._files_or_error("file_write")
+        if isinstance(files, ToolResult):
+            return files
+
+        user_path, error = _require_path("file_write", args.get("path"))
+        if error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=error)
+        content = args.get("content")
+        if not isinstance(content, str):
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr="file_write.content must be a string.",
+            )
+        mode = args.get("mode", "create")
+        if mode is None:
+            mode = "create"
+        if not isinstance(mode, str) or mode not in _FILE_WRITE_MODES:
+            modes = ", ".join(_FILE_WRITE_MODES)
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr=f"file_write.mode must be one of: {modes}.",
+            )
+
+        # Encoded once, and written as bytes, so a CRLF the model asked for is
+        # the CRLF that lands on disk: no newline translation anywhere.
+        payload = content.encode("utf-8")
+        if len(payload) > files.max_write_bytes:
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr=(
+                    f"file_write.content is {len(payload)} bytes, over the "
+                    f"{files.max_write_bytes} byte limit. Write it in append-mode pieces, "
+                    "or produce it in the sandbox with shell."
+                ),
+            )
+
+        resolved = files.policy.resolve_for_write(user_path)
+        if isinstance(resolved, PathPolicyError):
+            return ToolResult(exit_code=1, stdout="", stderr=resolved.message)
+        symlink_error = _refuse_symlink_target("file_write", user_path)
+        if symlink_error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=symlink_error)
+
+        exists = os.path.lexists(resolved)
+        if exists and mode == "create":
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr=(
+                    f"file_write.path already exists: {_shown(user_path)}. "
+                    "Use mode 'overwrite' or 'append' to change it."
+                ),
+            )
+        if exists and not os.path.isfile(resolved):
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr=f"file_write.path is not a regular file: {_shown(user_path)}",
+            )
+
+        if mode == "append" and exists:
+            # Append is read-modify-replace so the result is still one atomic
+            # `os.replace`, which means the existing content is held in memory:
+            # bounded by the same operator-facing number as the payload, rather
+            # than by whatever happens to be on disk.
+            try:
+                existing = Path(resolved).read_bytes()
+            except OSError as exc:
+                return ToolResult(
+                    exit_code=1, stdout="", stderr=_io_error("file_write", user_path, exc)
+                )
+            if len(existing) > files.max_write_bytes:
+                return ToolResult(
+                    exit_code=1,
+                    stdout="",
+                    stderr=(
+                        f"file_write cannot append to a file of {len(existing)} bytes, over "
+                        f"the {files.max_write_bytes} byte limit; use shell instead."
+                    ),
+                )
+            payload = existing + payload
+
+        failure = _atomic_write_bytes(resolved, payload)
+        if failure is not None:
+            return ToolResult(
+                exit_code=1, stdout="", stderr=_io_error("file_write", user_path, failure)
+            )
+
+        observation = {
+            "path": user_path,
+            "mode": mode,
+            "bytes_written": len(content.encode("utf-8")),
+            "total_bytes": len(payload),
+            "created": not exists,
+        }
+        return ToolResult(exit_code=0, stdout=wrap_external_data(observation), stderr="")
+
+    def _execute_file_edit(self, args: dict[str, Any]) -> ToolResult:
+        files = self._files_or_error("file_edit")
+        if isinstance(files, ToolResult):
+            return files
+
+        user_path, error = _require_path("file_edit", args.get("path"))
+        if error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=error)
+        old_str = args.get("old_str")
+        if not isinstance(old_str, str) or not old_str:
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr="file_edit.old_str must be a non-empty string.",
+            )
+        new_str = args.get("new_str")
+        if not isinstance(new_str, str):
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr="file_edit.new_str must be a string.",
+            )
+
+        resolved = files.policy.resolve_for_write(user_path, must_exist=True)
+        if isinstance(resolved, PathPolicyError):
+            return ToolResult(exit_code=1, stdout="", stderr=resolved.message)
+        symlink_error = _refuse_symlink_target("file_edit", user_path)
+        if symlink_error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=symlink_error)
+        if not os.path.isfile(resolved):
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr=f"file_edit.path is not a regular file: {_shown(user_path)}",
+            )
+
+        try:
+            data = Path(resolved).read_bytes()
+        except OSError as exc:
+            return ToolResult(exit_code=1, stdout="", stderr=_io_error("file_edit", user_path, exc))
+        if len(data) > files.max_write_bytes:
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr=(
+                    f"file_edit cannot edit a file of {len(data)} bytes, over the "
+                    f"{files.max_write_bytes} byte limit; use shell instead."
+                ),
+            )
+        if is_probably_binary(data):
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr=f"file_edit.path looks like a binary file: {_shown(user_path)}",
+            )
+        try:
+            # Strict decode, unlike `file_read`: a replacement character written
+            # back would silently corrupt the bytes it stood in for.
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr=f"file_edit.path is not valid UTF-8 text: {_shown(user_path)}",
+            )
+
+        matches = text.count(old_str)
+        if matches == 0:
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr=(
+                    "file_edit.old_str was not found in the file. Read the file and copy "
+                    "the text to replace exactly, including indentation and line breaks."
+                ),
+            )
+        if matches > 1:
+            return ToolResult(
+                exit_code=1,
+                stdout="",
+                stderr=(
+                    f"file_edit.old_str is ambiguous, {matches} matches, include more "
+                    "context so the snippet occurs exactly once."
+                ),
+            )
+
+        index = text.index(old_str)
+        line = text.count("\n", 0, index) + 1
+        updated = (text[:index] + new_str + text[index + len(old_str) :]).encode("utf-8")
+
+        failure = _atomic_write_bytes(resolved, updated)
+        if failure is not None:
+            return ToolResult(
+                exit_code=1, stdout="", stderr=_io_error("file_edit", user_path, failure)
+            )
+
+        observation = {
+            "path": user_path,
+            "replaced": True,
+            "line": line,
+            "bytes_written": len(updated),
+        }
+        return ToolResult(exit_code=0, stdout=wrap_external_data(observation), stderr="")
+
+
+def _runtime_mode(config: dict[str, Any]) -> str:
+    """Decide which mode's file-tool defaults apply, from the config `Tools` gets.
+
+    In Yolo the agent is handed the *whole* host config, which carries
+    ``mode: yolo``. In Fire the guest is handed the sanitized MMDS payload, which
+    deliberately carries no ``mode`` key at all — only the settings the host
+    chose to forward. So ``mode: yolo`` is the one positive signal for Yolo, and
+    everything else (a guest config, a bare ``{}`` in a test, a garbled value)
+    falls to ``fire``, whose defaults are the conservative ones: three fixed
+    mount points that exist only inside the microVM, rather than anything derived
+    from the host's cwd or home directory.
+    """
+    return "yolo" if config.get("mode") == "yolo" else "fire"
+
+
+def _require_path(label: str, raw: Any) -> tuple[str, str | None]:
+    """Check that a `path` argument is present and a string, before policy sees it."""
+    if not isinstance(raw, str) or not raw.strip():
+        return "", f"{label}.path must be a non-empty string."
+    return raw.strip(), None
+
+
+def _require_non_negative_int(field: str, raw: Any) -> tuple[int, str | None]:
+    if raw is None:
+        return 0, None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
+        return 0, f"{field} must be an integer greater than or equal to zero."
+    return raw, None
+
+
+def _resolve_read_max_chars(raw: Any) -> tuple[int | None, str | None]:
+    """Validate `file_read.max_chars`; ``None`` means "use the configured budget"."""
+    if raw is None:
+        return None, None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        return None, "file_read.max_chars must be an integer greater than zero."
+    return raw, None
+
+
+def _resolve_list_depth(raw: Any) -> tuple[int, str | None]:
+    if raw is None:
+        return DEFAULT_LIST_DIR_DEPTH, None
+    if isinstance(raw, bool) or not isinstance(raw, int) or not 1 <= raw <= MAX_LIST_DIR_DEPTH:
+        return 0, f"list_dir.depth must be an integer between 1 and {MAX_LIST_DIR_DEPTH}."
+    return raw, None
+
+
+def _resolve_max_entries(raw: Any, configured: int) -> tuple[int, str | None]:
+    """Resolve `max_entries` against the configured cap, which is also the ceiling."""
+    if raw is None:
+        return configured, None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        return 0, "list_dir.max_entries must be an integer greater than zero."
+    return min(raw, configured), None
+
+
+def _refuse_symlink_target(label: str, user_path: str) -> str | None:
+    """Refuse a write whose final component is itself a symlink.
+
+    `PathPolicy.resolve_for_write` already refuses a path crossing a symlink that
+    leaves the roots; this covers the remaining case, a link *inside* the roots.
+    Replacing the link's target rather than the link is the surprising outcome
+    either way, and "the model changed a file it did not name" is worth refusing
+    even when the file it would have changed was allowed.
+    """
+    if os.path.islink(user_path):
+        return f"{label}.path is a symlink; refusing to write through it: {_shown(user_path)}"
+    return None
+
+
+def _walk_dir(
+    root: Path,
+    display_root: PurePosixPath,
+    *,
+    depth: int,
+    max_entries: int,
+    include_hidden: bool,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Collect up to ``max_entries`` entries under ``root``, ``depth`` levels deep.
+
+    Paths are reported relative to ``display_root`` — the string the caller
+    supplied — not to the resolved directory, so a listing never reveals where an
+    in-root symlink actually points.
+
+    Symlinks are reported by type and never descended into: a link is a fact
+    about the directory, following it is a second containment question, and
+    refusing to ask it also makes a directory loop impossible. Truncation is
+    decided during a deterministic sorted-name traversal, so the *set* of entries
+    a capped listing returns is stable; the final list is then sorted by path for
+    presentation.
+    """
+    entries: list[dict[str, Any]] = []
+    truncated = False
+
+    def visit(current: Path, display: PurePosixPath, level: int) -> None:
+        nonlocal truncated
+        if truncated:
+            return
+        try:
+            names = sorted(os.listdir(current))
+        except OSError:
+            # A directory that cannot be listed (permissions, a race) is not a
+            # reason to fail the whole call; it simply contributes nothing.
+            return
+        for name in names:
+            if not include_hidden and name.startswith("."):
+                continue
+            if len(entries) >= max_entries:
+                truncated = True
+                return
+            child = current / name
+            child_display = display / name
+            try:
+                stat = os.lstat(child)
+            except OSError:
+                continue
+            kind = _entry_kind(stat.st_mode)
+            entries.append(
+                {
+                    "path": str(child_display),
+                    "type": kind,
+                    "size_bytes": int(stat.st_size),
+                }
+            )
+            if kind == "dir" and level < depth:
+                visit(child, child_display, level + 1)
+                if truncated:
+                    return
+
+    visit(root, display_root, 1)
+    entries.sort(key=lambda entry: str(entry["path"]))
+    return entries, truncated
+
+
+def _entry_kind(mode: int) -> str:
+    """Classify one directory entry from its ``lstat`` mode.
+
+    Symlinks are checked first and reported as ``symlink`` whatever they point
+    at, so the model is told about the indirection rather than about the target.
+    """
+    if stat_module.S_ISLNK(mode):
+        return "symlink"
+    if stat_module.S_ISDIR(mode):
+        return "dir"
+    return "file"
+
+
+def _atomic_write_bytes(target: Path, payload: bytes) -> OSError | None:
+    """Replace ``target`` with ``payload`` atomically, or return the failure.
+
+    A temporary file in the *same directory* (so `os.replace` is a rename within
+    one filesystem, which is atomic) is written, flushed, fsynced and then
+    renamed over the target. Every failure path removes the temporary file, so a
+    crash mid-write leaves either the old file untouched or, for a new path, no
+    file at all — never a half-written one and never a stray temporary.
+    """
+    directory = target.parent
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return exc
+
+    handle = None
+    tmp_name: str | None = None
+    try:
+        fd, tmp_name = tempfile.mkstemp(prefix=_ATOMIC_WRITE_PREFIX, dir=str(directory))
+        handle = os.fdopen(fd, "wb")
+        handle.write(payload)
+        handle.flush()
+        os.fsync(handle.fileno())
+        handle.close()
+        handle = None
+        os.replace(tmp_name, str(target))
+        tmp_name = None
+    except OSError as exc:
+        return exc
+    finally:
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
+        if tmp_name is not None:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+    return None
+
+
+def _io_error(label: str, user_path: str, exc: OSError) -> str:
+    """Render a filesystem failure without echoing the resolved host path.
+
+    ``OSError.strerror`` is the message without the filename ``str(exc)`` would
+    append, so the refusal quotes only the string the caller already supplied.
+    """
+    detail = exc.strerror or exc.__class__.__name__
+    return f"{label} failed on {_shown(user_path)}: {detail}"
 
 
 def _resolve_workdir(raw: Any) -> tuple[str | None, str | None]:

@@ -15,6 +15,7 @@ import agent.subagents as subagents_module
 from agent.agent import Agent
 from agent.llm_types import LLMResponse, ToolCall
 from agent.subagents import SubagentRunner
+from agent.tools import CAPABILITY_TOOL_NAMES, Tools
 from agent.transport import InProcessTransport
 from tests.fakes import ScriptedLLM
 
@@ -126,6 +127,10 @@ def test_build_child_config_restricts_tools_and_disables_recursion(tmp_path: Pat
         "web_search": True,
         "web_fetch": False,
         "http_request": False,
+        "file_read": False,
+        "list_dir": False,
+        "file_write": False,
+        "file_edit": False,
         "spawn_subagent": False,
     }
     assert config["subagents"]["enabled"] is False
@@ -391,3 +396,47 @@ def test_parent_does_not_leak_child_events(tmp_path: Path) -> None:
     assert dones[0]["reply"] == "parent done"
     # The child's result is surfaced once, as the spawn_subagent observation.
     assert "child done" in actions[0]["result"]["stdout"]
+
+
+def test_child_narrowed_to_file_read_cannot_list_directories(tmp_path: Path) -> None:
+    """Least privilege per subtask: `allowed_tools: ["file_read"]` grants only that."""
+    runner = _make_runner(
+        _ScriptedLLM([]),
+        tmp_path,
+        parent_enabled_tools=list(CAPABILITY_TOOL_NAMES),
+    )
+
+    config = runner._build_child_config({"allowed_tools": ["file_read"]}, max_iterations=5)
+    config["files"] = {"allowed_roots": [str(tmp_path)]}
+    child_tools = Tools(config=config, output_dir=str(tmp_path))
+
+    assert config["tools"]["file_read"] is True
+    assert config["tools"]["list_dir"] is False
+    assert child_tools.list_enabled() == ["file_read"]
+    assert {item["name"] for item in child_tools.schema()} == {"file_read"}
+
+    refused = child_tools.execute(ToolCall(tool="list_dir", args={"path": str(tmp_path)}))
+    assert refused.exit_code == 1
+    assert refused.stderr == "tool list_dir is not enabled."
+
+    target = tmp_path / "readable.txt"
+    target.write_text("visible", encoding="utf-8")
+    allowed = child_tools.execute(ToolCall(tool="file_read", args={"path": str(target)}))
+    assert allowed.exit_code == 0
+    assert "visible" in allowed.stdout
+
+
+def test_child_cannot_gain_a_file_tool_the_parent_lacks(tmp_path: Path) -> None:
+    runner = _make_runner(
+        _ScriptedLLM([]),
+        tmp_path,
+        parent_enabled_tools=["file_read"],
+    )
+
+    config = runner._build_child_config(
+        {"allowed_tools": ["file_read", "file_write", "file_edit"]}, max_iterations=5
+    )
+
+    assert config["tools"]["file_read"] is True
+    assert config["tools"]["file_write"] is False
+    assert config["tools"]["file_edit"] is False

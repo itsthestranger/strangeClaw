@@ -180,6 +180,10 @@ def test_agent_loads_config_file_when_llm_runtime_is_supplied(
                     "web_search": False,
                     "web_fetch": False,
                     "http_request": False,
+                    "file_read": False,
+                    "list_dir": False,
+                    "file_write": False,
+                    "file_edit": False,
                 },
                 "skills": {
                     "directory": str(skills_root),
@@ -559,7 +563,16 @@ def test_build_execution_prompt_drops_oldest_history_when_over_budget() -> None:
     assert "Configured integrations: none" in messages[0]["content"]
     payload = json.loads(messages[1]["content"])
     assert payload["recent_history"] == [{"type": "action", "idx": 3}]
-    assert payload["enabled_tools"] == ["http_request", "shell", "web_fetch", "web_search"]
+    assert payload["enabled_tools"] == [
+        "file_edit",
+        "file_read",
+        "file_write",
+        "http_request",
+        "list_dir",
+        "shell",
+        "web_fetch",
+        "web_search",
+    ]
     assert isinstance(payload["tool_schemas"], list)
     tool_names = [entry.get("name") for entry in payload["tool_schemas"] if isinstance(entry, dict)]
     safe_name_pattern = re.compile(r"^[A-Za-z0-9_-]{1,64}$")

@@ -15,7 +15,9 @@ import pytest
 import responses
 
 from agent.agent import _read_host_service_max_frame_bytes
+from agent.files import FIRE_DEFAULT_ROOTS
 from agent.protocol import decode_event, encode_event
+from agent.tools import CAPABILITY_TOOL_NAMES, FILE_TOOL_NAMES, Tools
 from agent.transport import DEFAULT_MAX_FRAME_BYTES, derive_max_frame_bytes
 from sandbox.fire import (
     DEFAULT_BOOT_ARGS,
@@ -2978,3 +2980,74 @@ def test_llm_config_fallback_template_carries_a_runtime_timezone() -> None:
     )
 
     assert template["runtime"] == {"timezone": "UTC"}
+
+
+def test_mmds_sanitizer_forwards_the_file_tool_toggles() -> None:
+    """The `tools` toggles for the file tools reach the guest config."""
+    agent_config = _agent_config(
+        model="openai/gpt-4.1-mini",
+        api_key="sk-host",
+        max_tokens=1024,
+        temperature=0.2,
+    )
+    agent_config["tools"] = {
+        "shell": True,
+        "web_search": False,
+        "web_fetch": False,
+        "http_request": False,
+        "file_read": True,
+        "list_dir": True,
+        "file_write": False,
+        "file_edit": False,
+    }
+
+    sanitized = _sanitize_agent_config_for_mmds(agent_config)
+
+    assert sanitized["tools"] == {
+        "shell": True,
+        "web_search": False,
+        "web_fetch": False,
+        "http_request": False,
+        "file_read": True,
+        "list_dir": True,
+        "file_write": False,
+        "file_edit": False,
+        "spawn_subagent": False,
+    }
+
+
+def test_guest_tools_honour_the_toggles_that_crossed_via_mmds() -> None:
+    """Round trip: what the sanitizer forwards is what the guest `Tools` enables."""
+    agent_config = _agent_config(
+        model="openai/gpt-4.1-mini",
+        api_key="sk-host",
+        max_tokens=1024,
+        temperature=0.2,
+    )
+    agent_config["tools"] = {name: False for name in CAPABILITY_TOOL_NAMES}
+    agent_config["tools"]["file_read"] = True
+
+    sanitized = _sanitize_agent_config_for_mmds(agent_config)
+    guest_tools = Tools(config=dict(sanitized))
+
+    assert guest_tools.list_enabled() == ["file_read"]
+    assert {item["name"] for item in guest_tools.schema()} == {"file_read"}
+    # The guest config carries no `mode` key, so the conservative Fire roots apply.
+    files = guest_tools.files_config
+    assert files is not None
+    assert [str(root) for root in files.allowed_roots] == list(FIRE_DEFAULT_ROOTS)
+
+
+def test_mmds_sanitizer_defaults_file_tools_on_when_tools_is_absent() -> None:
+    agent_config = _agent_config(
+        model="openai/gpt-4.1-mini",
+        api_key="sk-host",
+        max_tokens=1024,
+        temperature=0.2,
+    )
+    agent_config.pop("tools")
+
+    sanitized = _sanitize_agent_config_for_mmds(agent_config)
+
+    for name in FILE_TOOL_NAMES:
+        assert sanitized["tools"][name] is True

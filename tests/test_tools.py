@@ -10,7 +10,7 @@ import pytest
 
 from agent.broker_client import HostServiceError
 from agent.llm_types import ToolCall
-from agent.tools import SHELL_ENV_ALLOWLIST, Tools
+from agent.tools import CAPABILITY_TOOL_NAMES, SHELL_ENV_ALLOWLIST, Tools
 from tests.fakes import FakeBrokerClient
 
 
@@ -738,14 +738,19 @@ def test_capability_tool_descriptions_are_at_most_80_words() -> None:
 
 
 def test_capability_tool_schema_names_snapshot() -> None:
-    """The set of schema names `Tools.schema()` exposes is exactly the four builtins."""
+    """`Tools.schema()` exposes exactly the registered capability tools, all enabled."""
     schemas = Tools(config={}).schema()
 
-    assert {item["name"] for item in schemas} == {
+    assert {item["name"] for item in schemas} == set(CAPABILITY_TOOL_NAMES)
+    assert set(CAPABILITY_TOOL_NAMES) == {
         "shell",
         "web_search",
         "web_fetch",
         "http_request",
+        "file_read",
+        "list_dir",
+        "file_write",
+        "file_edit",
     }
 
 

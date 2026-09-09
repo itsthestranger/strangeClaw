@@ -52,6 +52,10 @@ tools:
   web_search: true              # Low risk: search endpoint queries
   web_fetch: true               # Low risk: URL retrieval (raw HTTP response)
   http_request: true            # Medium risk: arbitrary HTTP API calls
+  file_read: true               # Low risk: read a text file inside the allowed roots
+  list_dir: true                # Low risk: list a directory inside the allowed roots
+  file_write: true              # Medium risk: create, overwrite or append a whole file
+  file_edit: true               # Medium risk: replace one exact substring in a file
   spawn_subagent: false         # Orchestration: delegate a subtask to a child agent
 
 shell:

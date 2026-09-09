@@ -230,6 +230,10 @@ def test_load_config_sets_optional_defaults(tmp_path: Path) -> None:
         "web_search": True,
         "web_fetch": True,
         "http_request": True,
+        "file_read": True,
+        "list_dir": True,
+        "file_write": True,
+        "file_edit": True,
         "spawn_subagent": False,
     }
     assert loaded["subagents"] == {
