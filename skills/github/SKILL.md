@@ -8,31 +8,49 @@ tags: [api, github, repository]
 # GitHub API
 
 ## When To Use
-Use this skill when a task requires interacting with the GitHub REST API: creating issues, listing pull requests, reading repository contents, inspecting repository metadata, or diagnosing GitHub API errors.
+Use this skill when a task requires interacting with the GitHub REST (or,
+for a few gaps in REST, GraphQL) API: creating issues, listing or reviewing
+pull requests, reading or writing repository contents, inspecting Actions
+runs, searching, or diagnosing GitHub API errors.
 
-## Integration And Broker Rules
-Use `http_request` with `integration: "github"` for all GitHub API calls that require configured access.
-
-- Integration names are an authorization boundary. Use only names listed in execution context under `Configured integrations`.
-- Never set `Authorization` or other protected auth headers directly. Credentials are injected by the host-side broker.
-- Never ask the user to paste raw API tokens into task text.
-- If `integration: "github"` is unavailable or broker denies access, report inability with broker reason.
+## Requirements
+- The `http_request` tool with `integration: "github"` configured. If
+  `github` is not listed under `Configured integrations` in execution
+  context, report inability with the broker reason instead of attempting
+  the call.
+- Never set `Authorization` or other protected auth headers directly;
+  credentials are injected by the host-side broker. Never ask the user to
+  paste raw API tokens into task text.
 
 ## Workflow
-1. Identify the GitHub owner, repository, and operation.
-2. Ask for missing owner/repo/path/branch details before calling the API.
-3. Use `http_request` with `integration: "github"` for private repositories, writes, and authenticated reads.
-4. Follow pagination only until the requested data is complete.
-5. Inspect status codes, response body `message`, and `documentation_url` fields on errors.
-6. If broker returns `policy_denied`, include `requested_method`, `requested_url`, and `reason` in your report and do not retry the same denied request.
-7. If broker returns `rate_limited`, wait and retry once, or report the limitation when waiting is not appropriate.
-8. Summarize created issues, pull request lists, or file content findings.
+1. Identify the GitHub owner, repository, and operation; ask for missing
+   owner/repo/path/branch details before calling the API.
+2. Use `http_request` with `integration: "github"` for private repositories,
+   writes, and authenticated reads. Base URL is `https://api.github.com`.
+3. Consult the reference table below for the exact request shape once you
+   know which kind of operation this is.
+4. Follow pagination (`per_page`/`page`, the `Link` header) only until the
+   requested data is complete.
+5. Inspect status codes, response body `message`, and `documentation_url`
+   fields on errors (see Errors below).
+6. If broker returns `policy_denied`, include `requested_method`,
+   `requested_url`, and `reason` in your report and do not retry the same
+   denied request. If it returns `rate_limited`, wait and retry once, or
+   report the limitation when waiting is not appropriate.
+7. Summarize created issues, pull request lists, review outcomes, or file
+   content findings.
 
-## Repository Coordinates
-Repository endpoints use path variables `owner` and `repo`. Ask the user for these if they are not in the task. Include `ref=<branch_or_sha>` when the task targets a specific branch, tag, or commit.
+## Reference Table
 
-## Endpoint Patterns And Request Shapes
-Use base URL `https://api.github.com`.
+| Read `references/...` when... |
+|---|
+| `pulls-and-reviews.md` — creating/listing PRs, listing PR files, posting reviews or line comments, choosing `line`/`side` vs the legacy `position` field, toggling draft status, or enabling auto-merge. |
+| `contents-write.md` — reading a file's SHA before a write, creating/updating/deleting one file via the Contents API, or creating a new branch. |
+| `actions.md` — listing/inspecting workflow runs and jobs, re-running a workflow, or you were about to fetch logs/artifacts (read this first — that's not supported yet). |
+| `search.md` — searching code, issues/PRs, repositories, or commits, including query-syntax qualifiers and the separate search rate limit. |
+| `git-data.md` — committing changes to more than one file at once (blobs → tree → commit → ref), lower-level than the Contents API. |
+
+## Core Endpoint Patterns
 
 Create an issue (`POST /repos/{owner}/{repo}/issues`):
 
@@ -48,9 +66,11 @@ Create an issue (`POST /repos/{owner}/{repo}/issues`):
 }
 ```
 
-Optional issue fields include `assignees`, `labels`, and `milestone` when the user provides them or asks for them.
+Optional issue fields include `assignees`, `labels`, and `milestone` when the
+user provides or asks for them.
 
-List pull requests (`GET /repos/{owner}/{repo}/pulls`):
+List pull requests (`GET /repos/{owner}/{repo}/pulls`) — see
+`references/pulls-and-reviews.md` for creating, reviewing, and merging one:
 
 ```json
 {
@@ -62,9 +82,9 @@ List pull requests (`GET /repos/{owner}/{repo}/pulls`):
 }
 ```
 
-Useful query parameters include `state`, `head`, `base`, `sort`, `direction`, `per_page`, and `page`.
-
-Read repository contents (`GET /repos/{owner}/{repo}/contents/{path}`). Omit `{path}` to list the repository root:
+Read repository contents (`GET /repos/{owner}/{repo}/contents/{path}`, omit
+`{path}` to list the root) — see `references/contents-write.md` for writing
+or deleting a file:
 
 ```json
 {
@@ -76,22 +96,24 @@ Read repository contents (`GET /repos/{owner}/{repo}/contents/{path}`). Omit `{p
 }
 ```
 
-File response shape can be metadata JSON (with `content` and `encoding`) or raw text depending on accepted media type configured by policy defaults. If metadata JSON is returned for files, decode Base64 `content` before reasoning over text.
-
-Read repository metadata (`GET /repos/{owner}/{repo}`) when you need default branch, visibility, or permission indicators.
+File response shape can be metadata JSON (with Base64 `content`) or raw text
+depending on accepted media type. Decode Base64 before reasoning over text.
 
 ## Pagination
-GitHub REST list endpoints commonly use `per_page` and `page`, and may include a `Link` response header with `rel="next"`. Continue pagination only until the requested information is complete. If `Link` contains a next URL, call that URL directly with the same integration.
 
-## Rate Limits And Errors
-Important response headers can include rate-limit state such as remaining requests and reset time. For 403 responses, inspect the body and headers to distinguish missing permission from rate limiting.
+GitHub REST list endpoints commonly use `per_page` and `page`, and may
+include a `Link` response header with `rel="next"`. Continue pagination only
+until the requested information is complete; call the `Link` next URL
+directly with the same integration.
 
-- 400: malformed query or payload.
-- 401: integration credential invalid or missing.
-- 403: insufficient permission, secondary rate limit, or primary rate limit.
-- 404: repository/resource missing or token lacks access to a private repository.
-- 409: merge or state conflict depending on endpoint.
-- 422: validation failed, often duplicate issue data or invalid field values.
-- 429: rate limited; retry once with wait or report limitation.
+## Errors
 
-Report GitHub's `message` field and any relevant `documentation_url`, but avoid echoing credentials.
+- 400: malformed query or payload. 401: integration credential invalid or
+  missing. 403: insufficient permission, or a rate limit (see
+  `references/search.md` for the search-specific limit). 404: resource
+  missing or token lacks private-repo access. 409: merge/state conflict.
+  422: validation failed (often duplicate data or a stale SHA/ref). 429:
+  rate limited; retry once with wait or report the limitation.
+
+Report GitHub's `message` field and any `documentation_url`, but never echo
+credentials.
