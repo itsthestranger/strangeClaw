@@ -280,6 +280,156 @@ def test_follow_up_task_reuses_state_but_forces_replan(
     assert "plan" not in second_task["state"]
 
 
+def test_run_handles_structured_clarification_numbered_selection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    sandbox = FakeSandbox(
+        events=[
+            {
+                "type": "message",
+                "role": "clarification",
+                "content": {
+                    "question": "Which approach?",
+                    "options": [
+                        {"label": "Fast", "description": "Ship quickly"},
+                        {"label": "Safe", "description": "Take more time"},
+                    ],
+                    "allow_free_text": True,
+                },
+            },
+            {"type": "done", "success": True, "reply": "Done.", "state": {}, "files": []},
+        ]
+    )
+    answers = iter(["Start task", "2", "/quit"])
+    adapter = CLIAdapter(
+        sandbox=sandbox,
+        approval_mode="auto",
+        input_func=lambda _: next(answers),
+    )
+
+    adapter.run()
+
+    assert sandbox.sent == [{"type": "user_reply", "approved": True, "text": "Safe"}]
+    assert sandbox.stop_calls == 1
+
+    output = capsys.readouterr().out
+    assert "Clarification: Which approach?" in output
+    assert "1. Fast — Ship quickly" in output
+    assert "2. Safe — Take more time" in output
+    assert "type your own answer" in output
+
+
+def test_run_handles_structured_clarification_free_text_when_allowed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    sandbox = FakeSandbox(
+        events=[
+            {
+                "type": "message",
+                "role": "clarification",
+                "content": {
+                    "question": "Which approach?",
+                    "options": [
+                        {"label": "Fast"},
+                        {"label": "Safe"},
+                    ],
+                    "allow_free_text": True,
+                },
+            },
+            {"type": "done", "success": True, "reply": "Done.", "state": {}, "files": []},
+        ]
+    )
+    answers = iter(["Start task", "Something else entirely", "/quit"])
+    adapter = CLIAdapter(
+        sandbox=sandbox,
+        approval_mode="auto",
+        input_func=lambda _: next(answers),
+    )
+
+    adapter.run()
+
+    assert sandbox.sent == [
+        {"type": "user_reply", "approved": True, "text": "Something else entirely"}
+    ]
+    assert sandbox.stop_calls == 1
+
+
+def test_run_handles_structured_clarification_reprompts_on_invalid_input(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    sandbox = FakeSandbox(
+        events=[
+            {
+                "type": "message",
+                "role": "clarification",
+                "content": {
+                    "question": "Which approach?",
+                    "options": [
+                        {"label": "Fast"},
+                        {"label": "Safe"},
+                    ],
+                    "allow_free_text": False,
+                },
+            },
+            {"type": "done", "success": True, "reply": "Done.", "state": {}, "files": []},
+        ]
+    )
+    # "nope" is not a number and free text is disallowed -> re-prompt.
+    # "" is empty -> re-prompt. "9" is out of range -> re-prompt. "1" is valid.
+    answers = iter(["Start task", "nope", "", "9", "1", "/quit"])
+    adapter = CLIAdapter(
+        sandbox=sandbox,
+        approval_mode="auto",
+        input_func=lambda _: next(answers),
+    )
+
+    adapter.run()
+
+    assert sandbox.sent == [{"type": "user_reply", "approved": True, "text": "Fast"}]
+    assert sandbox.stop_calls == 1
+
+    output = capsys.readouterr().out
+    assert "reply cannot be empty" in output
+    assert "choose a number between 1 and 2" in output
+    assert "enter a number between 1 and 2" in output
+
+
+def test_run_handles_plain_string_clarification_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    sandbox = FakeSandbox(
+        events=[
+            {"type": "message", "role": "clarification", "content": "Which port?"},
+            {"type": "done", "success": True, "reply": "Done.", "state": {}, "files": []},
+        ]
+    )
+    answers = iter(["Start task", "Use 8080", "/quit"])
+    adapter = CLIAdapter(
+        sandbox=sandbox,
+        approval_mode="auto",
+        input_func=lambda _: next(answers),
+    )
+
+    adapter.run()
+
+    assert sandbox.sent == [{"type": "user_reply", "approved": True, "text": "Use 8080"}]
+    assert sandbox.stop_calls == 1
+
+    output = capsys.readouterr().out
+    assert "Clarification: Which port?" in output
+
+
 def test_follow_up_task_uses_redacted_in_memory_state(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

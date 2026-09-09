@@ -38,6 +38,8 @@ class CLIAdapter:
         self._latest_state = resume_state
         self._coordinator = coordinator
         self._events: queue.Queue[dict[str, Any]] = queue.Queue()
+        self._pending_clarify_options: list[dict[str, str]] | None = None
+        self._pending_clarify_allow_free_text: bool = True
         if self._coordinator is not None and self._latest_state is not None:
             self._coordinator.seed_state(session_id=self._session_id, state=self._latest_state)
 
@@ -70,7 +72,12 @@ class CLIAdapter:
                 print(content)
                 return
             if role == "clarification":
-                print(f"\nClarification: {content}")
+                raw_content = event.get("content")
+                if isinstance(raw_content, dict):
+                    self._show_structured_clarification(raw_content)
+                else:
+                    self._pending_clarify_options = None
+                    print(f"\nClarification: {content}")
                 return
             if role == "status":
                 print(f"\nStatus: {content}")
@@ -109,6 +116,9 @@ class CLIAdapter:
             return {"approved": False, "text": feedback}
 
         if role == "clarification":
+            options = self._pending_clarify_options
+            if options is not None:
+                return self._get_clarification_reply_with_options(options)
             text = self._read_input("Reply: ").strip()
             if self._is_exit_command(text):
                 raise CLIExitRequested()
@@ -236,6 +246,53 @@ class CLIAdapter:
             if exit_requested:
                 self._coordinator.stop_session(session_id=self._session_id)
                 return
+
+    def _show_structured_clarification(self, content: dict[str, Any]) -> None:
+        question = content.get("question", "")
+        options_raw = content.get("options") or []
+        allow_free_text = bool(content.get("allow_free_text", True))
+        options: list[dict[str, str]] = list(options_raw)
+
+        print(f"\nClarification: {question}")
+        for index, option in enumerate(options, start=1):
+            label = option.get("label", "")
+            description = option.get("description")
+            if description:
+                print(f"{index}. {label} — {description}")
+            else:
+                print(f"{index}. {label}")
+        if allow_free_text:
+            print("(Enter a number, or type your own answer.)")
+
+        self._pending_clarify_options = options
+        self._pending_clarify_allow_free_text = allow_free_text
+
+    def _get_clarification_reply_with_options(
+        self, options: list[dict[str, str]]
+    ) -> dict[str, Any]:
+        allow_free_text = self._pending_clarify_allow_free_text
+        while True:
+            text = self._read_input("Reply: ").strip()
+            if self._is_exit_command(text):
+                raise CLIExitRequested()
+
+            if not text:
+                print("\nError: reply cannot be empty.")
+                continue
+
+            if text.isdigit():
+                index = int(text)
+                if 1 <= index <= len(options):
+                    self._pending_clarify_options = None
+                    return {"approved": True, "text": options[index - 1]["label"]}
+                print(f"\nError: choose a number between 1 and {len(options)}.")
+                continue
+
+            if allow_free_text:
+                self._pending_clarify_options = None
+                return {"approved": True, "text": text}
+
+            print(f"\nError: enter a number between 1 and {len(options)}.")
 
     @staticmethod
     def _format_content(content: Any) -> str:
