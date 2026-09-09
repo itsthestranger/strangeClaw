@@ -34,8 +34,63 @@ Pre-1.0 semantic versioning: minor versions may add features.
   checkpoint ties the summary's Next Steps and Blocked sections to when a
   resumable `agent_done` should fire. The credentialed push half is out of
   scope until a host-side version-control service exists.
+- `file_read` and `list_dir` capability tools, default on, low risk. `file_read`
+  pages a text file by character offset and reports a binary file as
+  `{binary, size_bytes}` instead of content; `list_dir` returns sorted typed
+  entries up to three levels deep, capped with `truncated`, and reports symlinks
+  without following them.
+- `file_write` and `file_edit` capability tools, default on, medium risk.
+  `file_write` creates, overwrites or appends a whole file; `file_edit` is
+  `str_replace` with exact-once semantics (zero and two-or-more matches are both
+  errors) and reports the 1-based line it changed. Both write through a temporary
+  file in the target's own directory plus `os.replace`, so no half-written file
+  can survive a crash; both refuse to write through an existing symlink, return
+  byte counts rather than content, and leave line endings untouched. All four
+  file tools share the `agent/files.py` root allowlist; a root allowlist that
+  cannot be built removes them from the action surface rather than widening or
+  narrowing it.
+- `agent_list_skills` and `agent_activate_skill` control tools: the model can
+  re-read the skill index mid-task and activate a skill it only realised it
+  needed after a few observations, instead of paying for a full `agent_replan`.
+  An activation lasts the rest of the task, unlocks that skill's bundled files
+  for `agent_read_skill_file`, and is merged back into `plan.referenced_skills`
+  so a later replan cannot drop it. `skills.max_activated` (default 6) bounds
+  mid-task activation; past the cap, and for an unknown name, the model gets an
+  error observation.
+- Skill discovery records coded diagnostics instead of only logging:
+  `missing_name`, `missing_description`, `invalid_frontmatter`, `unreadable`,
+  `duplicate_name`, and the load-anyway `name_mismatch` warning, each with the
+  directory it came from. `Skills.diagnostics()` exposes them and
+  `Skills.summary_line()` renders one line ("4 skills loaded, 1 skipped: notion
+  (missing_description).") that the planning prompt, the `agent_list_skills`
+  observation and the agent log all carry, so a broken SKILL.md is no longer
+  indistinguishable from an absent one. Startup still never fails on a broken
+  skill.
+- The CLI renders structured clarifications with numbered options and a
+  free-text hint; a numeric reply submits the option's label, and empty,
+  out-of-range or disallowed input re-prompts.
+- Telegram renders clarification options as an inline keyboard: one button per
+  option (labels on the buttons, descriptions in the message body), callback
+  data `sc:<session-key>:<token>:<index>` well under Telegram's 64-byte cap, and
+  a per-chat pending map that resolves the index back to the label host-side.
+  Stale or unauthorized taps are answered and submit nothing; free text is still
+  accepted unless `allow_free_text` is false. The keyboard helper is generic, so
+  approve/deny prompts can reuse it.
+- `code-project` skill: detects a project's language, build system and test
+  runner from the files present rather than assuming one, scaffolds a fresh
+  Python project, runs its tests with a concise failure summary, and routes to
+  references for the debugging loop and sandbox-safe dependency management. It
+  is the first bundled skill exercising stage-3 disclosure with `scripts/`,
+  `references/` and `assets/` end to end.
 
 ### Changed
+- `github` skill split into a short router `SKILL.md` plus five task-scoped
+  references (pull requests and reviews, contents writes, Actions, search,
+  git-data), keeping activation cheap while covering the GraphQL-only gaps
+  (draft toggle, auto-merge) and the `position`/`line`/`side` review-comment
+  trap. The example `github` integration policy now allows `/search/*`,
+  `/repos/*/actions/*` and `/user/*`, with `PUT`/`DELETE` documented as opt-in
+  (commented out) for write workflows.
 - `agent_read_skill_file` pages skill reference files instead of hard-truncating
   them: optional `offset` and `max_chars` select the window, and the observation
   reports `offset`, `chars_returned`, `total_chars` and `has_more`.
