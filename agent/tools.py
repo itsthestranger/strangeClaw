@@ -645,7 +645,7 @@ class Tools:
         denylist = self._configured_env_denylist()
         extra: dict[str, str] = {}
         for key, value in raw.items():
-            if not isinstance(key, str) or not _ENV_NAME_PATTERN.match(key):
+            if not isinstance(key, str) or not _ENV_NAME_PATTERN.fullmatch(key):
                 return {}, (
                     "shell.env keys must be environment variable names "
                     "matching [A-Za-z_][A-Za-z0-9_]*."
