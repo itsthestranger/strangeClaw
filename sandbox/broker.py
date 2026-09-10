@@ -1340,7 +1340,9 @@ def _parse_web_search_payload(
         parsed_max_results = _to_positive_int(max_results_raw)
         if parsed_max_results is None:
             return _invalid_request("web_search.max_results must be a positive integer")
-        max_results = parsed_max_results
+        # The guest clamps to the operator's cap too, but the guest is not the
+        # boundary: a payload from anywhere else must not widen the slice.
+        max_results = min(parsed_max_results, default_max_results)
 
     return _WebSearchRequest(
         queries=tuple(queries),
