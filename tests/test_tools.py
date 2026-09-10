@@ -431,13 +431,146 @@ def test_tools_web_search_calls_broker_with_expected_payload() -> None:
             "broker",
             {
                 "action": "web_search",
-                "query": "llm",
+                "queries": ["llm"],
                 "max_results": 7,
             },
         )
     ]
     payload = _unwrap_data(result.stdout)
     assert payload["results"] == [{"title": "A", "url": "u", "snippet": "s"}]
+
+
+def test_tools_web_search_multi_query_payload_carries_every_filter() -> None:
+    broker = _recording_broker({"success": True, "groups": [], "partial": False})
+    tools = Tools(config={"web_search": {"max_results": 7}}, broker=broker)  # type: ignore[arg-type]
+
+    result = tools.execute(
+        ToolCall(
+            tool="web_search",
+            args={
+                "queries": ["  llm  ", "agents", "llm"],
+                "domains": ["Docs.Python.org", " example.com "],
+                "recency_days": 30,
+                "max_results": 3,
+            },
+        )
+    )
+
+    assert result.exit_code == 0
+    assert broker.calls == [
+        (
+            "broker",
+            {
+                "action": "web_search",
+                "queries": ["llm", "agents"],
+                "max_results": 3,
+                "domains": ["docs.python.org", "example.com"],
+                "recency_days": 30,
+            },
+        )
+    ]
+
+
+def test_tools_web_search_groups_envelope_passes_through() -> None:
+    envelope = {
+        "success": True,
+        "groups": [
+            {"query": "a", "results": [{"title": "A", "url": "u", "snippet": "s"}]},
+            {"query": "b", "results": []},
+        ],
+        "partial": True,
+    }
+    broker = _recording_broker(envelope)
+    tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
+
+    result = tools.execute(ToolCall(tool="web_search", args={"queries": ["a", "b"]}))
+
+    assert result.exit_code == 0
+    assert _unwrap_data(result.stdout) == envelope
+
+
+def test_tools_web_search_clamps_max_results_to_configured_cap() -> None:
+    broker = _recording_broker({"success": True, "results": []})
+    tools = Tools(config={"web_search": {"max_results": 5}}, broker=broker)  # type: ignore[arg-type]
+
+    result = tools.execute(ToolCall(tool="web_search", args={"query": "llm", "max_results": 99}))
+
+    assert result.exit_code == 0
+    assert broker.calls[0][1]["max_results"] == 5
+
+
+@pytest.mark.parametrize(
+    ("args", "expected_error"),
+    [
+        ({"query": "a", "queries": ["b"]}, "web_search accepts query or queries, not both."),
+        ({}, "web_search needs a query or a queries list."),
+        ({"query": "   "}, "web_search.query must be a string."),
+        ({"queries": []}, "web_search.queries must be a list of 1 to 4 non-empty strings."),
+        (
+            {"queries": ["a", "b", "c", "d", "e"]},
+            "web_search.queries must be a list of 1 to 4 non-empty strings.",
+        ),
+        ({"queries": ["a", ""]}, "web_search.queries must be a list of 1 to 4 non-empty strings."),
+        ({"queries": "a"}, "web_search.queries must be a list of 1 to 4 non-empty strings."),
+        (
+            {"queries": [{"q": "a"}]},
+            "web_search.queries must be a list of 1 to 4 non-empty strings.",
+        ),
+        ({"query": "x" * 401}, "web_search queries must be 400 characters or fewer."),
+        ({"queries": ["ok", "x" * 401]}, "web_search queries must be 400 characters or fewer."),
+        (
+            {"query": "a", "domains": ["Not A Host"]},
+            "web_search.domains entries must be hostnames matching ^[a-z0-9.-]+$.",
+        ),
+        (
+            {"query": "a", "domains": ["a.com/path"]},
+            "web_search.domains entries must be hostnames matching ^[a-z0-9.-]+$.",
+        ),
+        (
+            {"query": "a", "domains": [f"d{n}.com" for n in range(11)]},
+            "web_search.domains must be a list of at most 10 hostnames.",
+        ),
+        (
+            {"query": "a", "recency_days": 0},
+            "web_search.recency_days must be an integer between 1 and 3650.",
+        ),
+        (
+            {"query": "a", "recency_days": 3651},
+            "web_search.recency_days must be an integer between 1 and 3650.",
+        ),
+        (
+            {"query": "a", "recency_days": True},
+            "web_search.recency_days must be an integer between 1 and 3650.",
+        ),
+        (
+            {"query": "a", "max_results": 0},
+            "web_search.max_results must be an integer between 1 and 10.",
+        ),
+    ],
+)
+def test_tools_web_search_rejects_malformed_arguments(
+    args: dict[str, Any],
+    expected_error: str,
+) -> None:
+    broker = _recording_broker({"success": True, "results": []})
+    tools = Tools(config={}, broker=broker)  # type: ignore[arg-type]
+
+    result = tools.execute(ToolCall(tool="web_search", args=args))
+
+    assert result.exit_code == 1
+    assert result.stdout == ""
+    assert result.stderr == expected_error
+    assert broker.calls == []
+
+
+def test_tools_web_search_schema_names_every_argument() -> None:
+    schema = next(item for item in _every_tool().schema() if item["name"] == "web_search")
+
+    properties = schema["parameters"]["properties"]
+    assert set(properties) == {"query", "queries", "domains", "recency_days", "max_results"}
+    assert schema["parameters"]["additionalProperties"] is False
+    # Neither spelling is required on its own; the executor enforces the XOR.
+    assert "required" not in schema["parameters"]
 
 
 def test_tools_web_search_broker_denial_returns_wrapped_error_payload() -> None:

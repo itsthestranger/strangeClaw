@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import re
 import socket
 import time
 from collections.abc import Callable
@@ -41,6 +42,25 @@ _DEFAULT_DENIED_HOSTS: tuple[str, ...] = (
     "169.254.169.254",
 )
 _Handler = Callable[[dict[str, Any]], dict[str, Any]]
+
+# `web_search` fan-out limits. The guest validates these too, but the broker is
+# the trust boundary: a compromised guest image can send any payload it likes,
+# so every bound is re-checked here before a query reaches the search endpoint.
+_WEB_SEARCH_MAX_QUERIES = 4
+_WEB_SEARCH_MAX_QUERY_CHARS = 400
+_WEB_SEARCH_MAX_DOMAINS = 10
+_WEB_SEARCH_MAX_RECENCY_DAYS = 3650
+_WEB_SEARCH_DOMAIN_PATTERN = re.compile(r"^[a-z0-9.-]+$")
+# `recency_days` ceiling -> (Brave `freshness`, SearXNG `time_range`). The first
+# bucket whose ceiling the request fits wins; anything past the last bucket is
+# sent with no recency filter at all, because neither provider has a coarser
+# window than a year.
+_WEB_SEARCH_RECENCY_BUCKETS: tuple[tuple[int, str, str], ...] = (
+    (1, "pd", "day"),
+    (7, "pw", "week"),
+    (31, "pm", "month"),
+    (366, "py", "year"),
+)
 
 
 @dataclass
@@ -913,13 +933,68 @@ class RequestBroker:
         parsed = _parse_web_search_payload(payload, self._web_search_max_results())
         if isinstance(parsed, dict):
             return parsed
-        query, max_results = parsed
+        request = parsed
 
         search_format = self._web_search_format()
-        if search_format == "brave":
-            query_params = {"q": query}
-        else:
-            query_params = {"q": query, "format": "json"}
+        groups: list[dict[str, Any]] = []
+        partial = False
+        for query in request.queries:
+            outcome = self._run_web_search_query(
+                policy=policy,
+                endpoint=endpoint,
+                search_format=search_format,
+                query=query,
+                request=request,
+            )
+            if isinstance(outcome, dict):
+                # A rate limit part-way through a fan-out is reported as a
+                # partial answer, so the groups already paid for are not thrown
+                # away. The *first* query being limited, and every other kind of
+                # failure, is still the whole call's result — which is what the
+                # single-query contract has always returned.
+                if outcome.get("error") == "rate_limited" and groups:
+                    partial = True
+                    break
+                return outcome
+            groups.append({"query": query, "results": outcome})
+
+        if request.legacy_query:
+            # A pre-K2.16 guest sent `query` and knows only `{success, results}`.
+            # It gets exactly the envelope it has always got, byte for byte.
+            return {"success": True, "results": groups[0]["results"]}
+        envelope: dict[str, Any] = {"success": True, "groups": groups, "partial": partial}
+        if len(groups) == 1:
+            # Flat `results` alongside the group spares a one-query caller the
+            # unwrapping, and is the key an older reader would look for.
+            envelope["results"] = groups[0]["results"]
+        return envelope
+
+    def _run_web_search_query(
+        self,
+        *,
+        policy: Policy,
+        endpoint: str,
+        search_format: str,
+        query: str,
+        request: _WebSearchRequest,
+    ) -> list[dict[str, str]] | dict[str, Any]:
+        """Run one query, returning its normalized results or a failure envelope.
+
+        Each query is its own `_execute_policy_request`, so policy validation,
+        SSRF handling and the rate-limit bucket apply per query rather than per
+        fan-out: four queries cost four tokens.
+        """
+        query_text = query + _web_search_site_filter(request.domains)
+        # Both validators refuse CR/LF in a query and the site: filter is built
+        # only from hostnames that matched `^[a-z0-9.-]+$`, so no request-line
+        # splitting byte can reach the outbound URL. Asserted, not re-checked:
+        # if this ever trips it is a validator bug, not guest input.
+        assert "\r" not in query_text and "\n" not in query_text
+
+        query_params = {"q": query_text}
+        if search_format != "brave":
+            query_params["format"] = "json"
+        query_params.update(_web_search_recency_params(request.recency_days, search_format))
         search_url = _append_query_params(endpoint, query_params)
         execute_result = self._execute_policy_request(
             policy=policy,
@@ -928,6 +1003,7 @@ class RequestBroker:
             url=search_url,
             model_headers={},
             body=None,
+            rate_limit_key="_web_search",
         )
         if execute_result.get("success") is False:
             return execute_result
@@ -941,10 +1017,8 @@ class RequestBroker:
             return {"success": False, "error": "invalid_json", "detail": "expected object payload"}
 
         if search_format == "brave":
-            results = _normalize_brave_results(payload_json, max_results)
-        else:
-            results = _normalize_searxng_results(payload_json, max_results)
-        return {"success": True, "results": results}
+            return _normalize_brave_results(payload_json, request.max_results)
+        return _normalize_searxng_results(payload_json, request.max_results)
 
     def _handle_list_integrations(self, payload: dict[str, Any]) -> dict[str, Any]:
         _ = payload
@@ -1210,22 +1284,137 @@ def _parse_web_fetch_payload(payload: dict[str, Any]) -> str | dict[str, Any]:
     return url_raw.strip()
 
 
+@dataclass(frozen=True)
+class _WebSearchRequest:
+    """A validated `web_search` payload, whatever shape the guest sent."""
+
+    queries: tuple[str, ...]
+    max_results: int
+    domains: tuple[str, ...]
+    recency_days: int | None
+    # True when the guest sent the pre-K2.16 `query` string rather than a
+    # `queries` list, which is answered with the pre-K2.16 flat envelope.
+    legacy_query: bool
+
+
 def _parse_web_search_payload(
     payload: dict[str, Any],
     default_max_results: int,
-) -> tuple[str, int] | dict[str, Any]:
+) -> _WebSearchRequest | dict[str, Any]:
+    queries_raw = payload.get("queries")
     query_raw = payload.get("query")
-    if not isinstance(query_raw, str) or not query_raw.strip():
-        return _invalid_request("web_search.query must be a non-empty string")
-    query = query_raw.strip()
+    if queries_raw is not None and query_raw is not None:
+        return _invalid_request("web_search accepts query or queries, not both")
+    legacy_query = queries_raw is None
+    if legacy_query:
+        # The pre-K2.16 single-query payload. Guests newer than this broker send
+        # `queries`; older guest images (and older rootfs builds) send `query`,
+        # and both must keep working across an upgrade in either direction.
+        if not isinstance(query_raw, str) or not query_raw.strip():
+            return _invalid_request("web_search.query must be a non-empty string")
+        queries = [query_raw.strip()]
+    else:
+        parsed_queries = _parse_web_search_queries(queries_raw)
+        if isinstance(parsed_queries, dict):
+            return parsed_queries
+        queries = parsed_queries
 
+    for query in queries:
+        if len(query) > _WEB_SEARCH_MAX_QUERY_CHARS:
+            return _invalid_request(
+                f"web_search queries must be {_WEB_SEARCH_MAX_QUERY_CHARS} characters or fewer"
+            )
+        if "\r" in query or "\n" in query:
+            return _invalid_request("web_search queries must not contain line breaks")
+
+    domains = _parse_web_search_domains(payload.get("domains"))
+    if isinstance(domains, dict):
+        return domains
+    recency_days = _parse_web_search_recency_days(payload.get("recency_days"))
+    if isinstance(recency_days, dict):
+        return recency_days
+
+    max_results = default_max_results
     max_results_raw = payload.get("max_results")
-    if max_results_raw is None:
-        return query, default_max_results
-    max_results = _to_positive_int(max_results_raw)
-    if max_results is None:
-        return _invalid_request("web_search.max_results must be a positive integer")
-    return query, max_results
+    if max_results_raw is not None:
+        parsed_max_results = _to_positive_int(max_results_raw)
+        if parsed_max_results is None:
+            return _invalid_request("web_search.max_results must be a positive integer")
+        max_results = parsed_max_results
+
+    return _WebSearchRequest(
+        queries=tuple(queries),
+        max_results=max_results,
+        domains=domains,
+        recency_days=recency_days,
+        legacy_query=legacy_query,
+    )
+
+
+def _parse_web_search_queries(raw: Any) -> list[str] | dict[str, Any]:
+    shape = f"web_search.queries must be a list of 1 to {_WEB_SEARCH_MAX_QUERIES} non-empty strings"
+    if not isinstance(raw, list) or not 1 <= len(raw) <= _WEB_SEARCH_MAX_QUERIES:
+        return _invalid_request(shape)
+    queries: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            return _invalid_request(shape)
+        query = item.strip()
+        if query not in queries:
+            queries.append(query)
+    return queries
+
+
+def _parse_web_search_domains(raw: Any) -> tuple[str, ...] | dict[str, Any]:
+    if raw is None:
+        return ()
+    if not isinstance(raw, list) or len(raw) > _WEB_SEARCH_MAX_DOMAINS:
+        return _invalid_request(
+            f"web_search.domains must be a list of at most {_WEB_SEARCH_MAX_DOMAINS} hostnames"
+        )
+    domains: list[str] = []
+    for item in raw:
+        domain = item.strip().lower() if isinstance(item, str) else ""
+        if not _WEB_SEARCH_DOMAIN_PATTERN.fullmatch(domain):
+            return _invalid_request(
+                "web_search.domains entries must be hostnames matching ^[a-z0-9.-]+$"
+            )
+        if domain not in domains:
+            domains.append(domain)
+    return tuple(domains)
+
+
+def _parse_web_search_recency_days(raw: Any) -> int | dict[str, Any] | None:
+    if raw is None:
+        return None
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, int)
+        or not 1 <= raw <= _WEB_SEARCH_MAX_RECENCY_DAYS
+    ):
+        return _invalid_request(
+            "web_search.recency_days must be an integer between 1 and "
+            f"{_WEB_SEARCH_MAX_RECENCY_DAYS}"
+        )
+    return raw
+
+
+def _web_search_site_filter(domains: tuple[str, ...]) -> str:
+    """Render a domain allowlist as the `site:` clause both providers understand."""
+    if not domains:
+        return ""
+    return " (" + " OR ".join(f"site:{domain}" for domain in domains) + ")"
+
+
+def _web_search_recency_params(recency_days: int | None, search_format: str) -> dict[str, str]:
+    if recency_days is None:
+        return {}
+    for ceiling, brave_freshness, searxng_time_range in _WEB_SEARCH_RECENCY_BUCKETS:
+        if recency_days <= ceiling:
+            if search_format == "brave":
+                return {"freshness": brave_freshness}
+            return {"time_range": searxng_time_range}
+    return {}
 
 
 def _normalize_headers(value: Any) -> tuple[dict[str, str], str | None]:

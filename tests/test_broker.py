@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import requests
@@ -665,6 +666,273 @@ def test_handle_web_search_normalizes_searxng() -> None:
             {"title": "X", "url": "https://x.example", "snippet": "Snippet X"},
             {"title": "Y", "url": "https://y.example", "snippet": "Snippet Y"},
         ],
+    }
+
+
+def _search_config(search_format: str) -> dict[str, object]:
+    config = _broker_config()
+    config["web_search"] = {
+        "endpoint": "https://search.example.com/search",
+        "format": search_format,
+        "max_results": 10,
+    }
+    return config
+
+
+def _stub_search_response(body: object | None = None, count: int = 1) -> None:
+    for _ in range(count):
+        responses.add(
+            responses.GET,
+            "https://search.example.com/search",
+            json=body if body is not None else {"web": {"results": []}},
+            status=200,
+            headers={"Content-Type": "application/json"},
+        )
+
+
+def _sent_query_params() -> list[dict[str, list[str]]]:
+    return [parse_qs(urlsplit(str(call.request.url)).query) for call in responses.calls]
+
+
+@pytest.mark.parametrize(
+    ("recency_days", "expected_freshness"),
+    [(1, "pd"), (7, "pw"), (8, "pm"), (31, "pm"), (366, "py"), (367, None), (3650, None)],
+)
+@responses.activate
+def test_handle_web_search_maps_brave_freshness(
+    recency_days: int,
+    expected_freshness: str | None,
+) -> None:
+    broker = RequestBroker(credentials=_credentials(), config=_search_config("brave"))
+    _stub_search_response()
+
+    result = broker.handle(
+        {"action": "web_search", "queries": ["test"], "recency_days": recency_days}
+    )
+
+    assert result["success"] is True
+    params = _sent_query_params()[0]
+    assert params.get("freshness", [None]) == [expected_freshness]
+    assert "time_range" not in params
+
+
+@pytest.mark.parametrize(
+    ("recency_days", "expected_time_range"),
+    [(1, "day"), (7, "week"), (31, "month"), (366, "year"), (367, None)],
+)
+@responses.activate
+def test_handle_web_search_maps_searxng_time_range(
+    recency_days: int,
+    expected_time_range: str | None,
+) -> None:
+    broker = RequestBroker(credentials=_credentials(), config=_search_config("searxng"))
+    _stub_search_response({"results": []})
+
+    result = broker.handle(
+        {"action": "web_search", "queries": ["test"], "recency_days": recency_days}
+    )
+
+    assert result["success"] is True
+    params = _sent_query_params()[0]
+    assert params["format"] == ["json"]
+    assert params.get("time_range", [None]) == [expected_time_range]
+    assert "freshness" not in params
+
+
+@pytest.mark.parametrize("search_format", ["brave", "searxng"])
+@responses.activate
+def test_handle_web_search_expands_domains_into_site_filter(search_format: str) -> None:
+    broker = RequestBroker(credentials=_credentials(), config=_search_config(search_format))
+    _stub_search_response({"web": {"results": []}, "results": []})
+
+    result = broker.handle(
+        {"action": "web_search", "queries": ["test"], "domains": ["a.com", "b.example.org"]}
+    )
+
+    assert result["success"] is True
+    assert _sent_query_params()[0]["q"] == ["test (site:a.com OR site:b.example.org)"]
+
+
+@responses.activate
+def test_handle_web_search_fans_out_four_queries_into_groups() -> None:
+    broker = RequestBroker(credentials=_credentials(), config=_search_config("brave"))
+    for name in ("A", "B", "C", "D"):
+        responses.add(
+            responses.GET,
+            "https://search.example.com/search",
+            json={
+                "web": {
+                    "results": [
+                        {"title": name, "url": f"https://{name.lower()}.example", "description": ""}
+                    ]
+                }
+            },
+            status=200,
+            headers={"Content-Type": "application/json"},
+        )
+
+    result = broker.handle({"action": "web_search", "queries": ["a", "b", "c", "d"]})
+
+    assert len(responses.calls) == 4
+    assert [params["q"][0] for params in _sent_query_params()] == ["a", "b", "c", "d"]
+    assert result == {
+        "success": True,
+        "partial": False,
+        "groups": [
+            {
+                "query": query,
+                "results": [
+                    {"title": name, "url": f"https://{name.lower()}.example", "snippet": ""}
+                ],
+            }
+            for query, name in zip(["a", "b", "c", "d"], ["A", "B", "C", "D"], strict=True)
+        ],
+    }
+
+
+@responses.activate
+def test_handle_web_search_reports_partial_when_rate_limit_stops_the_fan_out() -> None:
+    credentials = _credentials()
+    # Two tokens, three queries: the third query is the one that gets refused.
+    credentials["_web_search"]["rate_limit"] = {"requests": 2, "per_seconds": 60}
+    broker = RequestBroker(credentials=credentials, config=_search_config("brave"))
+    _stub_search_response(count=2)
+
+    result = broker.handle({"action": "web_search", "queries": ["a", "b", "c"]})
+
+    assert len(responses.calls) == 2
+    assert result["success"] is True
+    assert result["partial"] is True
+    assert [group["query"] for group in result["groups"]] == ["a", "b"]
+    # Two groups, so no flat `results` key to mistake for the whole answer.
+    assert "results" not in result
+
+
+@responses.activate
+def test_handle_web_search_rate_limited_first_query_is_a_plain_failure() -> None:
+    credentials = _credentials()
+    credentials["_web_search"]["rate_limit"] = {"requests": 1, "per_seconds": 60}
+    broker = RequestBroker(credentials=credentials, config=_search_config("brave"))
+    _stub_search_response()
+    broker.handle({"action": "web_search", "queries": ["warm-up"]})
+
+    result = broker.handle({"action": "web_search", "queries": ["a", "b"]})
+
+    assert result["success"] is False
+    assert result["error"] == "rate_limited"
+
+
+@responses.activate
+def test_handle_web_search_single_query_list_keeps_flat_results_alongside_group() -> None:
+    broker = RequestBroker(credentials=_credentials(), config=_search_config("brave"))
+    _stub_search_response(
+        {"web": {"results": [{"title": "A", "url": "https://a.example", "description": "S"}]}}
+    )
+
+    result = broker.handle({"action": "web_search", "queries": ["only"]})
+
+    expected = [{"title": "A", "url": "https://a.example", "snippet": "S"}]
+    assert result == {
+        "success": True,
+        "groups": [{"query": "only", "results": expected}],
+        "partial": False,
+        "results": expected,
+    }
+
+
+@responses.activate
+def test_handle_web_search_legacy_query_payload_keeps_the_old_envelope() -> None:
+    """An older guest image sends `query` and must get exactly the old shape."""
+    broker = RequestBroker(credentials=_credentials(), config=_search_config("brave"))
+    _stub_search_response(
+        {"web": {"results": [{"title": "A", "url": "https://a.example", "description": "S"}]}}
+    )
+
+    result = broker.handle({"action": "web_search", "query": "legacy"})
+
+    assert result == {
+        "success": True,
+        "results": [{"title": "A", "url": "https://a.example", "snippet": "S"}],
+    }
+    assert _sent_query_params()[0] == {"q": ["legacy"]}
+
+
+@responses.activate
+def test_handle_web_search_deduplicates_queries_before_spending_requests() -> None:
+    broker = RequestBroker(credentials=_credentials(), config=_search_config("brave"))
+    _stub_search_response(count=2)
+
+    result = broker.handle({"action": "web_search", "queries": ["a", " a ", "b"]})
+
+    assert len(responses.calls) == 2
+    assert [group["query"] for group in result["groups"]] == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected_reason"),
+    [
+        (
+            {"query": "a", "queries": ["b"]},
+            "web_search accepts query or queries, not both",
+        ),
+        ({"queries": []}, "web_search.queries must be a list of 1 to 4 non-empty strings"),
+        (
+            {"queries": ["a", "b", "c", "d", "e"]},
+            "web_search.queries must be a list of 1 to 4 non-empty strings",
+        ),
+        ({"queries": "a"}, "web_search.queries must be a list of 1 to 4 non-empty strings"),
+        ({"queries": [7]}, "web_search.queries must be a list of 1 to 4 non-empty strings"),
+        ({"queries": ["   "]}, "web_search.queries must be a list of 1 to 4 non-empty strings"),
+        ({"queries": ["x" * 401]}, "web_search queries must be 400 characters or fewer"),
+        ({"query": "x" * 401}, "web_search queries must be 400 characters or fewer"),
+        ({"queries": ["a\r\nHost: evil"]}, "web_search queries must not contain line breaks"),
+        ({"query": "a\nb"}, "web_search queries must not contain line breaks"),
+        (
+            {"queries": ["a"], "domains": ["Not A Host"]},
+            "web_search.domains entries must be hostnames matching ^[a-z0-9.-]+$",
+        ),
+        (
+            {"queries": ["a"], "domains": ["a.com/../b"]},
+            "web_search.domains entries must be hostnames matching ^[a-z0-9.-]+$",
+        ),
+        (
+            {"queries": ["a"], "domains": ["a.com b.com"]},
+            "web_search.domains entries must be hostnames matching ^[a-z0-9.-]+$",
+        ),
+        (
+            {"queries": ["a"], "domains": "a.com"},
+            "web_search.domains must be a list of at most 10 hostnames",
+        ),
+        (
+            {"queries": ["a"], "domains": [f"d{n}.com" for n in range(11)]},
+            "web_search.domains must be a list of at most 10 hostnames",
+        ),
+        (
+            {"queries": ["a"], "recency_days": 0},
+            "web_search.recency_days must be an integer between 1 and 3650",
+        ),
+        (
+            {"queries": ["a"], "recency_days": 3651},
+            "web_search.recency_days must be an integer between 1 and 3650",
+        ),
+        (
+            {"queries": ["a"], "recency_days": "7"},
+            "web_search.recency_days must be an integer between 1 and 3650",
+        ),
+    ],
+)
+def test_handle_web_search_rejects_malformed_payloads(
+    payload: dict[str, object],
+    expected_reason: str,
+) -> None:
+    broker = RequestBroker(credentials=_credentials(), config=_broker_config())
+
+    result = broker.handle({"action": "web_search", **payload})
+
+    assert result == {
+        "success": False,
+        "error": "invalid_request",
+        "reason": expected_reason,
     }
 
 

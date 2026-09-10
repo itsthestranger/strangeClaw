@@ -70,6 +70,17 @@ _WEB_FETCH_FIND_WINDOW_CHARS = 300
 # cost, so the guest drops them rather than the host: the broker stays a pipe.
 _WEB_FETCH_KEPT_HEADERS = ("content-type", "content-length", "last-modified")
 
+# `web_search` fan-out limits. One decision, one observation, up to four broker
+# calls: a research turn that would otherwise burn four decisions on four
+# obviously-parallel queries spends one. These bounds are mirrored broker-side —
+# the guest checks them so the model gets a usable error message, the broker
+# checks them because it, not the guest, is the trust boundary.
+_WEB_SEARCH_MAX_QUERIES = 4
+_WEB_SEARCH_MAX_QUERY_CHARS = 400
+_WEB_SEARCH_MAX_DOMAINS = 10
+_WEB_SEARCH_MAX_RECENCY_DAYS = 3650
+_WEB_SEARCH_DOMAIN_PATTERN = re.compile(r"^[a-z0-9.-]+$")
+
 # Shell output budget, in characters, split evenly between head and tail. The
 # default is the operator-facing `shell.max_output_chars`; a single call may ask
 # for more with the `max_output_chars` argument, up to the hard ceiling. The
@@ -754,24 +765,67 @@ class Tools:
         return {
             "name": "web_search",
             "description": (
-                "Runs `query` against the configured search engine through the host "
-                "broker. On success, exit_code is 0 and stdout holds JSON between DATA "
-                "markers: {results: [{title, url, snippet}]}, capped at the configured "
-                "max_results with no paging — narrow the query for different "
-                "results. On failure, stdout holds the broker's error JSON; for "
-                "policy_denied, do not retry the same query — report reason, "
-                "requested_method, requested_url. Use web_fetch to read a page's "
-                "content."
+                "Searches through the host broker: `query`, or `queries` for up "
+                "to 4 independent searches — four searches, one turn. `domains` "
+                "and `recency_days` filter them all. On success stdout holds JSON "
+                "between DATA markers: {results: [{title, url, snippet}]}, or "
+                "{groups: [{query, results}], partial} for `queries`; partial "
+                "means a rate limit cut it short. Capped at max_results, no "
+                "paging — narrow the query. On failure stdout holds the broker's "
+                "error JSON; never retry a policy_denied query. Use web_fetch to "
+                "read a page."
             ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "The search query text.",
+                        "description": (
+                            "The search query text, up to "
+                            f"{_WEB_SEARCH_MAX_QUERY_CHARS} characters. Mutually "
+                            "exclusive with queries."
+                        ),
+                    },
+                    "queries": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "minItems": 1,
+                        "maxItems": _WEB_SEARCH_MAX_QUERIES,
+                        "description": (
+                            f"1 to {_WEB_SEARCH_MAX_QUERIES} distinct query "
+                            "strings run in one call, each up to "
+                            f"{_WEB_SEARCH_MAX_QUERY_CHARS} characters. Mutually "
+                            "exclusive with query."
+                        ),
+                    },
+                    "domains": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "maxItems": _WEB_SEARCH_MAX_DOMAINS,
+                        "description": (
+                            "Restrict every query to these hostnames, e.g. "
+                            '["docs.python.org"]. Lower-case letters, digits, dots '
+                            f"and hyphens only, at most {_WEB_SEARCH_MAX_DOMAINS}."
+                        ),
+                    },
+                    "recency_days": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": _WEB_SEARCH_MAX_RECENCY_DAYS,
+                        "description": (
+                            "Keep only results from the last N days. The engine "
+                            "rounds up to its nearest window (day, week, month, "
+                            "year); beyond a year there is no filter."
+                        ),
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": (
+                            "Results per query, 1 to the configured cap. Defaults to the cap."
+                        ),
                     },
                 },
-                "required": ["query"],
                 "additionalProperties": False,
             },
         }
@@ -888,23 +942,60 @@ class Tools:
         }
 
     def _execute_web_search(self, args: dict[str, Any]) -> ToolResult:
-        query = args.get("query")
-        if not isinstance(query, str) or not query.strip():
-            return ToolResult(exit_code=1, stdout="", stderr="web_search.query must be a string.")
-        max_results = self._configured_max_results()
-        if max_results is None:
+        """Fan one decision out to up to four searches.
+
+        The model picks either `query` (one search, flat `{results}` observation)
+        or `queries` (up to four, grouped observation). Either way the broker is
+        handed a `queries` list; the single-query observation is unwrapped back
+        to the flat shape here so a plain search reads exactly as it always has.
+        """
+        queries, single, error = _resolve_web_search_queries(args)
+        if error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=error)
+        domains, error = _resolve_web_search_domains(args.get("domains"))
+        if error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=error)
+        recency_days, error = _resolve_web_search_recency_days(args.get("recency_days"))
+        if error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=error)
+        max_results_cap = self._configured_max_results()
+        if max_results_cap is None:
             return ToolResult(
                 exit_code=1,
                 stdout="",
                 stderr="web_search.max_results must be a positive integer.",
             )
-        return self._dispatch_broker_action(
-            {
-                "action": "web_search",
-                "query": query.strip(),
-                "max_results": max_results,
-            },
-            label="web_search",
+        max_results, error = _resolve_web_search_max_results(
+            args.get("max_results"), max_results_cap
+        )
+        if error is not None:
+            return ToolResult(exit_code=1, stdout="", stderr=error)
+
+        payload: dict[str, Any] = {
+            "action": "web_search",
+            "queries": queries,
+            "max_results": max_results,
+        }
+        if domains:
+            payload["domains"] = domains
+        if recency_days is not None:
+            payload["recency_days"] = recency_days
+
+        outcome = self._call_broker_action(payload, label="web_search")
+        if isinstance(outcome, ToolResult):
+            return outcome
+        if outcome.get("success") is not True or not single:
+            # A denial envelope is the model's contract and passes through
+            # untouched; so does the grouped envelope the `queries` form asked for.
+            return ToolResult(
+                exit_code=0 if outcome.get("success") else 1,
+                stdout=wrap_external_data(outcome),
+                stderr="",
+            )
+        return ToolResult(
+            exit_code=0,
+            stdout=wrap_external_data({"success": True, "results": _single_group_results(outcome)}),
+            stderr="",
         )
 
     def _execute_web_fetch(self, args: dict[str, Any]) -> ToolResult:
@@ -2291,6 +2382,101 @@ def _positive_int(raw: Any, default: int) -> int:
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
         return default
     return raw
+
+
+def _resolve_web_search_queries(args: dict[str, Any]) -> tuple[list[str], bool, str | None]:
+    """Resolve `query` XOR `queries` into the query list sent to the broker.
+
+    The second element says which spelling the model used: it decides whether the
+    observation is unwrapped to the flat single-query shape.
+    """
+    query_raw = args.get("query")
+    queries_raw = args.get("queries")
+    if query_raw is not None and queries_raw is not None:
+        return [], False, "web_search accepts query or queries, not both."
+    if query_raw is not None:
+        if not isinstance(query_raw, str) or not query_raw.strip():
+            return [], True, "web_search.query must be a string."
+        query = query_raw.strip()
+        if len(query) > _WEB_SEARCH_MAX_QUERY_CHARS:
+            return [], True, _web_search_query_length_error()
+        return [query], True, None
+    if queries_raw is None:
+        return [], True, "web_search needs a query or a queries list."
+    shape = (
+        f"web_search.queries must be a list of 1 to {_WEB_SEARCH_MAX_QUERIES} non-empty strings."
+    )
+    if not isinstance(queries_raw, list) or not 1 <= len(queries_raw) <= _WEB_SEARCH_MAX_QUERIES:
+        return [], False, shape
+    queries: list[str] = []
+    for item in queries_raw:
+        if not isinstance(item, str) or not item.strip():
+            return [], False, shape
+        query = item.strip()
+        if len(query) > _WEB_SEARCH_MAX_QUERY_CHARS:
+            return [], False, _web_search_query_length_error()
+        # Repeating a query would spend a rate-limit token on an answer the
+        # model already has, so duplicates collapse rather than being refused.
+        if query not in queries:
+            queries.append(query)
+    return queries, False, None
+
+
+def _web_search_query_length_error() -> str:
+    return f"web_search queries must be {_WEB_SEARCH_MAX_QUERY_CHARS} characters or fewer."
+
+
+def _resolve_web_search_domains(raw: Any) -> tuple[list[str], str | None]:
+    if raw is None:
+        return [], None
+    if not isinstance(raw, list) or len(raw) > _WEB_SEARCH_MAX_DOMAINS:
+        return [], (
+            f"web_search.domains must be a list of at most {_WEB_SEARCH_MAX_DOMAINS} hostnames."
+        )
+    domains: list[str] = []
+    for item in raw:
+        domain = item.strip().lower() if isinstance(item, str) else ""
+        if not _WEB_SEARCH_DOMAIN_PATTERN.fullmatch(domain):
+            return [], "web_search.domains entries must be hostnames matching ^[a-z0-9.-]+$."
+        if domain not in domains:
+            domains.append(domain)
+    return domains, None
+
+
+def _resolve_web_search_recency_days(raw: Any) -> tuple[int | None, str | None]:
+    if raw is None:
+        return None, None
+    if (
+        isinstance(raw, bool)
+        or not isinstance(raw, int)
+        or not 1 <= raw <= _WEB_SEARCH_MAX_RECENCY_DAYS
+    ):
+        return None, (
+            "web_search.recency_days must be an integer between 1 and "
+            f"{_WEB_SEARCH_MAX_RECENCY_DAYS}."
+        )
+    return raw, None
+
+
+def _resolve_web_search_max_results(raw: Any, cap: int) -> tuple[int, str | None]:
+    """Resolve the per-query result count, defaulting to the configured cap."""
+    if raw is None:
+        return cap, None
+    if isinstance(raw, bool) or not isinstance(raw, int) or raw < 1:
+        return 0, f"web_search.max_results must be an integer between 1 and {cap}."
+    # Asking for more than the operator configured is clamped rather than
+    # refused: the model has no way to know the cap before it calls.
+    return min(raw, cap), None
+
+
+def _single_group_results(outcome: dict[str, Any]) -> list[Any]:
+    """Pull the one result list out of a broker envelope for a one-query call."""
+    results = outcome.get("results")
+    if results is None:
+        groups = outcome.get("groups")
+        if isinstance(groups, list) and groups and isinstance(groups[0], dict):
+            results = groups[0].get("results")
+    return results if isinstance(results, list) else []
 
 
 def _resolve_web_fetch_extract(raw: Any) -> tuple[str, str | None]:
