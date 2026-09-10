@@ -165,9 +165,9 @@ runtime and can be enabled or disabled in config:
 
 Disabled tools are removed from the model's action surface.
 
-The four file tools share one permission boundary, `agent/files.py`'s
-`PathPolicy`: a root allowlist that every model-authored path is checked against
-before anything is opened. Absolute POSIX paths only, no `..` segments, no `~`
+The four file tools — and `shell`/`shell_start`'s `workdir` — share one
+permission boundary, `agent/files.py`'s `PathPolicy`: a root allowlist that
+every model-authored path is checked against before anything is opened. Absolute POSIX paths only, no `..` segments, no `~`
 expansion, no unicode normalisation, and containment is decided before existence
 so a path outside the roots is refused as outside rather than as "not found" —
 which would otherwise answer "does this file exist?" for arbitrary host paths. A
@@ -192,7 +192,8 @@ session outputs directory, and refuses to default to `$HOME`. `Tools` reads
 config is the sanitized MMDS payload and carries no `mode` key, so anything that
 is not explicitly Yolo gets the conservative Fire defaults. A root allowlist that
 cannot be built removes all four tools from the action surface rather than
-falling back to a wider or narrower one.
+falling back to a wider or narrower one, and `workdir` is refused for as long as
+that lasts rather than running unchecked.
 
 The `shell` tool builds its child environment from an explicit allowlist
 (`PATH`, `HOME`, `LANG`, `TERM`, `TZ`, plus `shell.env_passthrough`) instead of
@@ -202,7 +203,11 @@ already built from scratch by guest init, so this changes nothing there. A call
 may add its own variables with `env` and choose its own working directory with
 `workdir`; the added names are filtered by the `shell.env_denylist` globs, so the
 allowlist governs what is inherited and the denylist governs what the model may
-add.
+add. `workdir` is a model-authored path like any other, so it goes through the
+same file path policy the file tools use: an absolute directory inside the
+allowed roots, with no
+`~` expansion and no `..`, and it is refused outright when the roots could not
+be built.
 
 `shell` output is capped at `shell.max_output_chars` (per call, overridable up to
 a hard ceiling), keeping the head *and* the tail of each stream — errors live at

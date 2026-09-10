@@ -217,7 +217,9 @@ def test_shell_env_refuses_credential_shaped_names_but_passes_ordinary_ones(
 def test_shell_workdir_sets_cwd_and_a_missing_directory_is_refused(tmp_path: Path) -> None:
     workdir = tmp_path / "project"
     workdir.mkdir()
-    tools = Tools(config={}, output_dir=str(tmp_path))
+    # `workdir` goes through the file path policy (K2.24), so the directory has
+    # to sit inside an allowed root for this K1.7 behaviour to be reachable.
+    tools = Tools(config={"files": {"allowed_roots": [str(tmp_path)]}}, output_dir=str(tmp_path))
 
     ran = tools.execute(ToolCall(tool="shell", args={"command": "pwd", "workdir": str(workdir)}))
     refused = tools.execute(
@@ -251,6 +253,9 @@ def test_spilled_output_is_absent_from_done_files(tmp_path: Path, make_agent: Ag
     )
     agent, host_transport = make_agent(
         llm=scripted_llm,
+        # `workdir` goes through the file path policy (K2.24), so the output
+        # directory the command runs in has to be an allowed root.
+        config_overrides={"files": {"allowed_roots": [str(output_dir)]}},
         output_dir=str(output_dir),
         max_iterations=5,
     )

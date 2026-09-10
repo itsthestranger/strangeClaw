@@ -1,8 +1,8 @@
 """Path policy and file helpers shared by the file tools.
 
 Every tool that names a filesystem path — `file_read`, `list_dir`, `file_write`,
-`file_edit`, and `shell`'s `workdir` — funnels its path argument through
-:class:`PathPolicy` before touching the disk. The policy answers one question:
+`file_edit`, and `shell`/`shell_start`'s `workdir` — funnels its path argument
+through :class:`PathPolicy` before touching the disk. The policy answers one question:
 *may this model-authored string become that host path?* Everything else (what to
 do with the file, how to render it) belongs to the tool.
 

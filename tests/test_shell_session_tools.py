@@ -251,12 +251,20 @@ def test_tty_mode_gives_the_session_a_terminal(tools: Tools) -> None:
     assert "isatty True" in output
 
 
-def test_workdir_is_honoured(tools: Tools, tmp_path: Any) -> None:
-    started = _start(tools, "pwd", workdir=str(tmp_path))
+def test_workdir_is_honoured(tmp_path: Path) -> None:
+    # `workdir` goes through the file path policy (K2.24), so this `Tools` is
+    # rooted at the directory the session is asked to run in.
+    config = _sessions_config()
+    config["files"] = {"allowed_roots": [str(tmp_path)]}
+    instance = Tools(config=config, output_dir=str(tmp_path))
+    try:
+        started = _start(instance, "pwd", workdir=str(tmp_path))
 
-    output, _observation = _poll_until(
-        tools, started["session_id"], lambda text, _obs: str(tmp_path) in text
-    )
+        output, _observation = _poll_until(
+            instance, started["session_id"], lambda text, _obs: str(tmp_path) in text
+        )
+    finally:
+        instance.shutdown()
 
     assert str(tmp_path) in output
 
@@ -384,7 +392,7 @@ def test_dropped_bytes_are_reported_when_the_ring_overflows() -> None:
         (
             "shell_start",
             {"command": "true", "workdir": "/nope/not/here"},
-            "shell_start.workdir does not exist: /nope/not/here",
+            "shell_start.workdir: Path is outside the allowed roots: '/nope/not/here'",
         ),
         (
             "shell_poll",

@@ -173,10 +173,15 @@ def test_tools_reset_task_state_leaves_symlinks_undereferenced(tmp_path: Path) -
     assert target.read_text(encoding="utf-8") == "precious"
 
 
+def _rooted_at(tmp_path: Path) -> dict[str, Any]:
+    """A config whose only allowed root is `tmp_path`, so `workdir` may name it."""
+    return {"files": {"allowed_roots": [str(tmp_path)]}}
+
+
 def test_tools_shell_workdir_sets_cwd(tmp_path: Path) -> None:
     workdir = tmp_path / "work"
     workdir.mkdir()
-    tools = Tools(config={}, output_dir=str(tmp_path))
+    tools = Tools(config=_rooted_at(tmp_path), output_dir=str(tmp_path))
 
     result = tools.execute(ToolCall(tool="shell", args={"command": "pwd", "workdir": str(workdir)}))
 
@@ -185,7 +190,7 @@ def test_tools_shell_workdir_sets_cwd(tmp_path: Path) -> None:
 
 
 def test_tools_shell_rejects_missing_workdir(tmp_path: Path) -> None:
-    tools = Tools(config={}, output_dir=str(tmp_path))
+    tools = Tools(config=_rooted_at(tmp_path), output_dir=str(tmp_path))
 
     result = tools.execute(
         ToolCall(tool="shell", args={"command": "pwd", "workdir": str(tmp_path / "nope")})
@@ -198,12 +203,21 @@ def test_tools_shell_rejects_missing_workdir(tmp_path: Path) -> None:
 def test_tools_shell_rejects_file_as_workdir(tmp_path: Path) -> None:
     target = tmp_path / "file.txt"
     target.write_text("x", encoding="utf-8")
-    tools = Tools(config={}, output_dir=str(tmp_path))
+    tools = Tools(config=_rooted_at(tmp_path), output_dir=str(tmp_path))
 
     result = tools.execute(ToolCall(tool="shell", args={"command": "pwd", "workdir": str(target)}))
 
     assert result.exit_code == 1
     assert "shell.workdir is not a directory" in result.stderr
+
+
+def test_tools_shell_rejects_workdir_outside_the_allowed_roots(tmp_path: Path) -> None:
+    tools = Tools(config=_rooted_at(tmp_path), output_dir=str(tmp_path))
+
+    result = tools.execute(ToolCall(tool="shell", args={"command": "pwd", "workdir": "/etc"}))
+
+    assert result.exit_code == 1
+    assert "shell.workdir: Path is outside the allowed roots: '/etc'" in result.stderr
 
 
 def test_tools_shell_env_reaches_child(tmp_path: Path) -> None:

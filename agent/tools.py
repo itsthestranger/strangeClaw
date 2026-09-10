@@ -463,7 +463,7 @@ class Tools:
         if limit_error is not None:
             return ToolResult(exit_code=1, stdout="", stderr=limit_error)
 
-        cwd, workdir_error = _resolve_workdir(args.get("workdir"))
+        cwd, workdir_error = self._resolve_workdir(args.get("workdir"))
         if workdir_error is not None:
             return ToolResult(exit_code=1, stdout="", stderr=workdir_error)
 
@@ -634,6 +634,48 @@ class Tools:
             return DEFAULT_SHELL_MAX_OUTPUT_CHARS
         return min(raw, _MAX_SHELL_MAX_OUTPUT_CHARS)
 
+    def _resolve_workdir(self, raw: Any, *, label: str = "shell") -> tuple[str | None, str | None]:
+        """Resolve the `workdir` argument through the file path policy.
+
+        Returns ``(cwd, error)``; ``(None, None)`` when the argument is absent,
+        which leaves the child on the tool's default cwd. ``label`` names the
+        tool in the refusal, so `shell_start` reports its own argument rather
+        than `shell`'s.
+
+        `workdir` is a model-authored path like `file_read.path`, so it goes
+        through the same :class:`~agent.files.PathPolicy` gate: absolute POSIX
+        path, no ``~`` expansion, no ``..`` segment, inside a root, and the
+        read-side symlink rules (a component that resolves out of the roots is
+        refused). The refusal quotes only what the caller supplied — never the
+        resolved host path — for the reason `agent/files.py` gives: in Yolo the
+        roots sit inside a real home directory and a refusal must not become a
+        directory-layout oracle.
+
+        When the roots could not be built the argument is refused rather than
+        run unchecked: the file tools drop off the action surface in that case,
+        and `workdir` must fail closed with them.
+        """
+        if raw is None:
+            return None, None
+        if not isinstance(raw, str) or not raw.strip():
+            return None, f"{label}.workdir must be a non-empty string when provided."
+        user_path = raw.strip()
+
+        files = self._files_or_error(f"{label}.workdir")
+        if isinstance(files, ToolResult):
+            return None, files.stderr
+
+        resolved = files.policy.resolve_for_read(user_path, must_exist=True)
+        if isinstance(resolved, PathPolicyError):
+            if resolved.reason == "not_found":
+                # Kept as its own sentence because it is the one refusal the
+                # model can act on without re-reading the root allowlist.
+                return None, f"{label}.workdir does not exist: {_shown(user_path)}"
+            return None, f"{label}.workdir: {resolved.message}"
+        if not os.path.isdir(resolved):
+            return None, f"{label}.workdir is not a directory: {_shown(user_path)}"
+        return str(resolved), None
+
     def _resolve_extra_env(self, raw: Any) -> tuple[dict[str, str], str | None]:
         """Validate the model-supplied `env` mapping against the denylist."""
         if raw is None:
@@ -730,7 +772,8 @@ class Tools:
                     "workdir": {
                         "type": "string",
                         "description": (
-                            "Existing directory to run the command in. "
+                            "Existing directory to run the command in: an absolute "
+                            "path inside the allowed roots, with no '..' or '~'. "
                             "Defaults to the agent's current directory."
                         ),
                     },
@@ -1850,7 +1893,8 @@ class Tools:
                     "workdir": {
                         "type": "string",
                         "description": (
-                            "Existing directory to run the command in. "
+                            "Existing directory to run the command in: an absolute "
+                            "path inside the allowed roots, with no '..' or '~'. "
                             "Defaults to the agent's current directory."
                         ),
                     },
@@ -1980,7 +2024,7 @@ class Tools:
                 stdout="",
                 stderr="shell_start.command must be a non-empty string.",
             )
-        cwd, workdir_error = _resolve_workdir(args.get("workdir"), label="shell_start")
+        cwd, workdir_error = self._resolve_workdir(args.get("workdir"), label="shell_start")
         if workdir_error is not None:
             return ToolResult(exit_code=1, stdout="", stderr=workdir_error)
         tty = args.get("tty", False)
@@ -2355,26 +2399,6 @@ def _io_error(label: str, user_path: str, exc: OSError) -> str:
     """
     detail = exc.strerror or exc.__class__.__name__
     return f"{label} failed on {_shown(user_path)}: {detail}"
-
-
-def _resolve_workdir(raw: Any, *, label: str = "shell") -> tuple[str | None, str | None]:
-    """Validate the `workdir` argument, returning ``(cwd, error)``.
-
-    ``label`` names the tool in the error message, so `shell_start` reports its
-    own argument rather than `shell`'s.
-    """
-    if raw is None:
-        return None, None
-    if not isinstance(raw, str) or not raw.strip():
-        return None, f"{label}.workdir must be a non-empty string when provided."
-    candidate = Path(raw.strip()).expanduser()
-    try:
-        resolved = candidate.resolve(strict=True)
-    except OSError:
-        return None, f"{label}.workdir does not exist: {raw}"
-    if not resolved.is_dir():
-        return None, f"{label}.workdir is not a directory: {raw}"
-    return str(resolved), None
 
 
 def _positive_int(raw: Any, default: int) -> int:
