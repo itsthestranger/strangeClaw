@@ -11,8 +11,10 @@ RUN apt-get update \
       ca-certificates \
       curl \
       dirmngr \
+      git \
       gnupg \
       iproute2 \
+      python3-pytest \
       software-properties-common \
       tini \
       tzdata \
@@ -40,7 +42,9 @@ COPY firecracker/rootfs/entrypoint.sh /tmp/entrypoint.sh
 
 # Guest runtime dependencies are intentionally minimal. HTTP and LLM calls run
 # through host services, so no HTTP client, LiteLLM, or provider SDK is installed
-# in the guest venv.
+# in the guest venv. `git` and `python3-pytest` above are for the model's own
+# work, not the agent: checkpoint-and-resume patches out with git, and
+# code-project's run_tests.sh falls back to `python3 -m pytest`.
 RUN python3.11 -m venv /opt/strangeclaw/.venv \
     && /opt/strangeclaw/.venv/bin/pip install --upgrade pip \
     && /opt/strangeclaw/.venv/bin/pip install --no-cache-dir 'PyYAML>=6.0.1' \
