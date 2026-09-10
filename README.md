@@ -6,9 +6,9 @@ strangeClaw is a small autonomous agent built from scratch (no agent framework) 
 
 In **Fire mode**, the agent loop runs inside a Firecracker microVM with no host filesystem access and no secrets. When it needs an authenticated API call, the request goes to a **host-side broker** that checks policy, injects credentials, redacts the response, and hands back only the result. The agent observes denials instead of holding keys. Risky work stays inside the VM.
 
-> **Status:** Work in progress, not production-ready. It's a personal project, but a working one — Yolo mode, Fire mode, the request broker, and optional sequential subagents all run today.
+> **Status:** Work in progress, not production-ready. It's a personal project, but a working one — Yolo mode, Fire mode, the request broker, file tools, background shell sessions, and optional sequential subagents all run today.
 >
-> **Next up:** filesystem tools and background shell sessions.
+> **Next up:** consent, a host-side approval gate for actions with real-world consequences (spending, account changes, publishing), on top of the VM and broker boundaries that already exist.
 
 ## Why This Exists
 
@@ -64,8 +64,26 @@ HOST
 - CLI and Telegram adapters.
 - Provider-agnostic LLM access through LiteLLM.
 - Host-side LLM proxy in Fire mode, so LLM credentials stay off the guest.
-- Host-side request broker for `web_search`, `web_fetch`, and `http_request`.
+- Host-side request broker for `web_search`, `web_fetch`, and `http_request`,
+  with multi-query `web_search`: up to four independent searches, each
+  policy-checked and rate-limited on its own, in one call.
+- File tools (`file_read`, `list_dir`, `file_write`, `file_edit`) checked
+  against a per-mode root allowlist before anything is opened.
+- Background shell sessions (`shell_start`, `shell_poll`, `shell_write`,
+  `shell_kill`) for a dev server, a long test run, or a program that prompts,
+  behind one config toggle, off by default.
+- Structured clarification: `agent_clarify` can offer tappable options instead
+  of only a free-text question, rendered as numbered choices in the CLI and an
+  inline keyboard in Telegram.
+- Mid-task skill activation: the model can list the installed skills and
+  activate one it only realized it needed partway through a task, without a
+  full replan.
 - Skills loaded from `skills/<name>/SKILL.md` using the Agent Skills format.
+  Bundled skills split into supervision skills that encode a supervisor's
+  judgment (`verify-work`, `human-in-the-loop`, `checkpoint-and-resume`),
+  domain skills that supply the mechanics (`code-project`, `github`, `notion`,
+  `web-research`), and an authoring skill for writing new ones
+  (`skill-creator`).
 - Optional sequential subagents: the agent can delegate a subtask to a child
   agent in the same sandbox (disabled by default).
 - Per-session state, output files, optional event journals, and Fire runtime log
@@ -127,8 +145,14 @@ walkthrough.
   dependencies change.
 - Fire mode does not support resume across sessions; files persist only while a
   session VM is running.
-- `shell` is powerful and high risk. Use Yolo mode only for trusted workflows,
-  and review tool settings before running untrusted tasks.
+- `shell` and the background shell session tools (`shell_start`/`shell_poll`/
+  `shell_write`/`shell_kill`, off by default) are powerful and high risk. Use
+  Yolo mode only for trusted workflows, and review tool settings before
+  running untrusted tasks.
+- No consent or approval gate exists yet for actions with real-world
+  consequences (spending, account changes, publishing); `approval_mode:
+  review` only pauses once for plan review, it does not gate individual tool
+  calls.
 - The project is intended for local experimentation, not production deployment
   or multi-user SaaS.
 

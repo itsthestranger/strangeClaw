@@ -42,6 +42,16 @@ and policy enforcement for broker-backed tools:
 Unauthenticated public internet access can still happen directly from the guest
 through enabled tools such as `shell`.
 
+## File Roots
+
+`file_read`, `list_dir`, `file_write`, and `file_edit` are checked against a
+root allowlist before anything is opened. In Fire mode the roots are fixed
+guest mount points, not paths chosen from the host: `/output`, `/workspace`,
+and `/tmp/strangeclaw-work`. An operator-configured `files.allowed_roots` that
+omits `/output` leaves the file tools unable to write the directory its
+artefacts are copied back from, though `shell` still can. See [Configuration](configuration.md#files) for the
+caps and the full root-resolution rules.
+
 ## Host Services
 
 Fire mode uses the same host-services channel for broker calls and LLM calls.
@@ -160,6 +170,9 @@ Guest-visible:
 - Tool toggles and loop/context settings.
 - Non-secret `web_search` settings: endpoint, format, max results.
 - `web_fetch.max_response_bytes`.
+- The validated `files` section: `allowed_roots`, `max_read_chars`,
+  `max_write_bytes`, `max_list_entries`.
+- `shell.max_sessions`, `shell.session_buffer_bytes`, `shell.session_max_seconds`.
 - `skills` settings.
 - `host_services.llm_timeout_seconds`.
 - Network settings needed to configure guest NAT/DNS.
@@ -184,8 +197,17 @@ after changes to:
 - The guest config file path or MMDS payload shape.
 - Guest network bootstrap in `entrypoint.sh`.
 - Agent loop, tool, skill, transport, or proxy code copied into the guest.
+- The `firecracker/rootfs/Dockerfile` package list.
 - Guest Python dependencies.
 - Built-in skills under `skills/`.
+
+The image now also installs `git` and `python3-pytest` in the guest rootfs.
+These are for the model's own work inside the sandbox, not for the agent
+runtime: `checkpoint-and-resume` patches work out with `git`, and
+`code-project`'s test runner falls back to `python3 -m pytest` when a project
+has no other configured runner. A rootfs built before this milestone (K2) does
+not have either binary and must be rebuilt, since guest code and the bundled
+skills both changed.
 
 ## Common Failures
 

@@ -72,6 +72,15 @@ Free-form prose is not a valid execution decision. Completion is a structured
 `agent_done` action. Runtime safety exits still exist for iteration limits,
 transport shutdown, and sandbox failures.
 
+Besides the three that redirect or end the loop, the model has four more
+control tools available on any turn: `agent_list_skills` and
+`agent_activate_skill` to see and load a skill mid-task (see
+[Skills](#skills)), `agent_read_skill_file` to page a skill's bundled
+reference files, and `agent_update_plan` to update the plan's step statuses
+without a full `agent_replan` (below). None of these end the loop; they refine
+what the model knows or is tracking before its next `agent_done`,
+`agent_clarify`, or `agent_replan`.
+
 A context-window rejection is the one provider failure the loop treats as its
 own case, because retrying the same prompt cannot succeed and recording the
 failure as an observation only makes the context larger. On overflow the loop
@@ -137,7 +146,9 @@ Tools are capabilities and form the permission boundary. They are built into the
 runtime and can be enabled or disabled in config:
 
 - `shell`: run shell commands. High risk.
-- `web_search`: search via the host broker. Low risk.
+- `web_search`: search via the host broker; one call may carry up to four
+  independent `queries`, each its own policy-validated broker request. Low
+  risk.
 - `web_fetch`: fetch a public URL via the host broker. Low risk.
 - `http_request`: make structured HTTP/API calls via the host broker. Medium
   risk.
@@ -249,6 +260,20 @@ Installing a skill grants no new access. Skills can only influence how the model
 uses already-enabled tools. Bundled files are loaded on demand through
 `agent_read_skill_file`; bundled scripts are only inert files until the model
 uses the `shell` tool to run them.
+
+Bundled skills fall into two layers. Supervision skills encode a supervisor's
+judgment and are domain-agnostic: `verify-work` (derive acceptance criteria,
+check a returned artifact against them, decide accept, redo or escalate),
+`human-in-the-loop` (cadence and content of status updates, when to ask via
+`agent_clarify` versus proceed on a stated assumption, briefing a subagent that
+cannot itself ask), and `checkpoint-and-resume` (make progress durable across
+an ephemeral VM or context reset). Domain skills supply the mechanics a
+supervision skill is generic about; `code-project` is the first one, covering
+toolchain detection, running tests, and the reproduce-isolate-hypothesize-fix
+debugging loop. The two layers compose: `code-project` activates `verify-work`
+before it reports a fix done, rather than duplicating verification logic
+itself. A later domain (research, data work, ops) would plug into the same
+supervision skills unchanged.
 
 Activation happens at two points, not one. At planning time the model names
 skills in `plan.referenced_skills` and the loop injects each SKILL.md before the

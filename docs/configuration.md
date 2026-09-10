@@ -372,6 +372,15 @@ search:
     - json
 ```
 
+No config keys changed for multi-query search. A `web_search` call may pass
+`queries` (up to four strings) instead of a single `query`, plus `domains` (up
+to 10 hostnames) and `recency_days` to filter every query in the group. Each
+query in the list is still its own broker request, checked and rate-limited
+independently against the same `credentials._web_search` policy above, so a
+`rate_limit` set there is consumed once per query, not once per call. If the
+limit is hit partway through the group, the broker stops and the observation's
+`partial` flag is true, naming only the queries still needed in a retry.
+
 ## Web Fetch
 
 The host broker returns the raw HTTP response as decoded text; the guest decides
