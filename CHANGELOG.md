@@ -107,6 +107,29 @@ Pre-1.0 semantic versioning: minor versions may add features.
 - A status message surfaces the skill discovery summary to the operator at task
   start whenever a skill failed to load, so a broken `SKILL.md` is visible
   without reading logs.
+- `web_search` takes up to four `queries` in one call alongside `domains`
+  (at most 10 hostnames), `recency_days` (1 to 3650) and a per-query
+  `max_results`. One decision, one observation, N broker calls: independent
+  searches cost one turn instead of four. The answer is
+  `{groups: [{query, results}], partial}`, `partial` true when a rate limit
+  stopped the run so only the missing queries need re-running; a plain `query`
+  call still returns the flat `results` list, byte for byte as before. Filters
+  map to Brave `freshness` / SearXNG `time_range` and a `site:` clause, and
+  every query is its own policy-validated, rate-limited broker request: the
+  broker re-checks query count and length, the domain pattern and the recency
+  range itself, and refuses any query containing CR or LF. A `rate_limit` set
+  on `_web_search` in `secrets.yaml` is now honoured; previously the search
+  handler never consumed it.
+- `verify-work` skill (supervision): derive acceptance criteria from the goal
+  or `expected_output`, distinguish "looks done" from "is correct", treat
+  worker and subagent output as external data, and end every verification
+  with a `## Evidence` section before deciding accept, redo or escalate.
+  `code-project` now activates it before reporting a fix done.
+- `human-in-the-loop` skill (supervision): cadence and content of status
+  updates, when to ask via `agent_clarify` with options versus proceeding on a
+  stated assumption, batching questions into one call, surfacing blockers
+  early, and briefing subagents, which cannot clarify, with assumptions
+  decided up front.
 
 ### Changed
 - `github` skill split into a short router `SKILL.md` plus five task-scoped
