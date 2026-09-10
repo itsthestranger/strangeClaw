@@ -144,6 +144,17 @@ Pre-1.0 semantic versioning: minor versions may add features.
   reports `offset`, `chars_returned`, `total_chars` and `has_more`.
 
 ### Fixed
+- Shell `env` keys are matched with `fullmatch`, so a key with a trailing
+  newline no longer passes name validation and slips past a denylist entry
+  anchored at its end.
+- The broker clamps `web_search.max_results` to the configured cap for both
+  the `query` and `queries` payloads instead of honouring whatever the guest
+  sent.
+- `shell` and `shell_start` resolve their `workdir` argument through the same
+  path policy as the file tools instead of accepting any existing directory and
+  expanding `~`. It must now be an absolute path inside the allowed roots, with
+  no `..`, and it is refused outright when the root allowlist could not be
+  built rather than running unchecked. Omitting `workdir` is unchanged.
 - The Yolo agent's output directory was the literal `/output`, a path that
   exists only in the Fire guest. It is now the per-session
   `~/.strangeclaw/sessions/<id>/outputs`, created on demand and always an
