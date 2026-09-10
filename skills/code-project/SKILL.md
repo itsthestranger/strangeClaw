@@ -47,6 +47,9 @@ runner -- a repo's file layout tells you, guessing wastes turns.
 6. **Before adding, removing, or upgrading a dependency**, read
    `references/dependencies.md` -- the sandbox has no `sudo` and no
    `curl | sh`-style installs are safe to run.
+7. **Before reporting a fix as done**, activate `verify-work` and follow it
+   -- passing tests are not by themselves acceptance evidence; that skill
+   covers deriving criteria and producing the evidence a human needs.
 
 ## Reference Table
 | Read... | When... |
