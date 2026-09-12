@@ -169,6 +169,17 @@ Pre-1.0 semantic versioning: minor versions may add features.
   `=== STRANGECLAW GUEST FATAL ===` to the guest console. The sandbox sends the
   guest a `stop` event and waits briefly for it to exit before closing the
   vsock, and the guest treats a transport closed while idle as a clean exit.
+- `patch_out.sh` no longer fails with "ambiguous argument 'HEAD'" on a freshly
+  scaffolded repository that has no commits yet. The work in progress is
+  committed onto the checkpoint branch as the repository's first commit and
+  exported with `format-patch --root`, and the caller's original, still unborn,
+  branch is restored with an empty index and tree, since `git checkout` cannot
+  check out a branch that has no commit.
+- The Fire guest image and entrypoint only created `/output`, though the
+  default file roots and the docs promised `/workspace` and
+  `/tmp/strangeclaw-work` as well, so the first `file_write` or `workdir`
+  naming either path failed on a missing directory. The entrypoint now creates
+  all three roots at boot and the image ships `/workspace` alongside `/output`.
 
 ## [0.3.0] - 2026-09-07
 
