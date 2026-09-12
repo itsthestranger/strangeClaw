@@ -181,6 +181,31 @@ Pre-1.0 semantic versioning: minor versions may add features.
   naming either path failed on a missing directory. The entrypoint now creates
   all three roots at boot and the image ships `/workspace` alongside `/output`.
 
+- A provider failure during execution was retried without limit: each
+  runtime error became an `agent_decision_error` observation and cost one
+  iteration, so a daily-quota 429 arriving mid-run recorded twenty-odd
+  identical errors in two seconds and the task was finally reported as having
+  reached the iteration limit, hiding the quota error that stopped it. Three
+  consecutive provider failures now end the task with a failed `done` naming
+  the provider's own message, the third failure still journalled. Any turn the
+  provider answers resets the count, including one whose decision the loop
+  cannot parse, and a context overflow keeps its own compaction-and-retry path.
+- The native tool-calling probe no longer reads a slow or rate-limited
+  endpoint as one without tool calling. It runs under the configured
+  `timeout_seconds` with a token budget a reasoning model can finish inside,
+  and a timeout, a 429, a 5xx or a connection failure is surfaced as a request
+  error and probed again on the next turn instead of pinning the session to
+  schema-in-prompt for good. The resolved mode is logged at INFO and every
+  fallback at WARNING with its reason, so an operator can see a session
+  configured for native tool calls stop using them.
+- The iteration-cap message named only the guard that stopped the run. The
+  loop now reads the tail of its own history and appends the cause to both the
+  clarification and the failed `done` reply: three identical calls to one tool,
+  or three turns that produced no valid decision with the last error quoted on
+  one line. A tail showing neither pattern keeps the message it always had, and
+  the subagent runner matches the reply as a prefix, so a capped child still
+  reports `max_iterations`.
+
 ## [0.3.0] - 2026-09-07
 
 ### Added
