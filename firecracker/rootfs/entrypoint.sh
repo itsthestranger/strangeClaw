@@ -56,7 +56,7 @@ if [ ! -e /dev/vsock ]; then
   fatal "/dev/vsock not found — guest kernel must have CONFIG_VIRTIO_VSOCKETS=y (built-in)"
 fi
 
-mkdir -p "${RUN_DIR}" /output
+mkdir -p "${RUN_DIR}" /output /workspace /tmp/strangeclaw-work
 chmod 700 "${RUN_DIR}"
 
 log "Bringing up ${MMDS_IFACE} for MMDS access"

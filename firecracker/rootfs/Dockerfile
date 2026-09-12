@@ -53,4 +53,4 @@ RUN python3.11 -m venv /opt/strangeclaw/.venv \
     && rm -f /sbin/init \
     && printf '#!/bin/sh\nexec /sbin/tini -- /sbin/entrypoint.sh\n' > /sbin/init \
     && chmod 0755 /sbin/init \
-    && mkdir -p /run/strangeclaw /output
+    && mkdir -p /run/strangeclaw /output /workspace

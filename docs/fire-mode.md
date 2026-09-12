@@ -47,10 +47,12 @@ through enabled tools such as `shell`.
 `file_read`, `list_dir`, `file_write`, and `file_edit` are checked against a
 root allowlist before anything is opened. In Fire mode the roots are fixed
 guest mount points, not paths chosen from the host: `/output`, `/workspace`,
-and `/tmp/strangeclaw-work`. An operator-configured `files.allowed_roots` that
-omits `/output` leaves the file tools unable to write the directory its
-artefacts are copied back from, though `shell` still can. See [Configuration](configuration.md#files) for the
-caps and the full root-resolution rules.
+and `/tmp/strangeclaw-work`. The guest entrypoint creates all three at boot,
+so they exist before the agent runtime starts. An operator-configured
+`files.allowed_roots` that omits `/output` leaves the file tools unable to
+write the directory its artefacts are copied back from, though `shell` still
+can. See [Configuration](configuration.md#files) for the caps and the full
+root-resolution rules.
 
 ## Host Services
 
