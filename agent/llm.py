@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from typing import Any
 
 import litellm
@@ -14,6 +15,8 @@ from agent.llm_types import (
     ToolCall,
 )
 
+LOGGER = logging.getLogger(__name__)
+
 # Appended to every rejection reason so the model is told the rule it broke, not
 # just the symptom. The one-decision-per-turn invariant itself never relaxes.
 ONE_DECISION_RULE = "Emit exactly one structured decision per turn."
@@ -21,6 +24,18 @@ ONE_DECISION_RULE = "Emit exactly one structured decision per turn."
 # Longest fragment of a model-authored payload echoed back inside a rejection
 # reason. Long enough to be recognisable, short enough not to flood the prompt.
 _REASON_PREVIEW_LIMIT = 160
+
+# Token budget for one capability probe. The probe schema is a single tiny tool
+# and the reply is thrown away, so the cost is negligible -- but a reasoning
+# model spends its first tokens thinking, and a budget of a handful of tokens
+# cuts it off before it can reach the tool call and makes a capable endpoint
+# look incapable.
+_PROBE_MAX_TOKENS = 256
+
+# Reason recorded when a probe reply arrived intact and simply carried no tool
+# call. That is the one genuine "this endpoint has no native tool calling"
+# signal; every other failure is about the request, not the capability.
+_NO_TOOL_CALL_PROBE_REASON = "no tool call in probe reply"
 
 # Lower-cased fragments that identify a context-window rejection in a provider
 # error message. Providers disagree on wording and only some of them set a
@@ -195,32 +210,70 @@ class LLMClient:
         )
 
     def _resolve_native_tool_choice_mode(self) -> str | None:
+        """Return the tool-choice mode to use, or None for schema-in-prompt.
+
+        Choosing prompt mode silently is how a session configured for native
+        tool calling ends up parsing prose without anyone noticing, so every
+        outcome is logged: the resolved mode at INFO, a fallback at WARNING with
+        the reason that caused it.
+        """
         configured_mode = _required_action_tool_choice_mode(self.native_tool_choice)
         if not self.native_probe:
             return configured_mode
         if self._native_probe_ran:
             return self._native_tool_choice_resolved
 
-        self._native_probe_ran = True
         modes_to_try = _native_tool_choice_probe_order(configured_mode)
         last_client_error: Exception | None = None
+        last_reason = _NO_TOOL_CALL_PROBE_REASON
 
         for mode in modes_to_try:
-            probe_result = self._probe_native_mode(mode)
+            try:
+                probe_result = self._probe_native_mode(mode)
+            except _ProbeInconclusiveError as inconclusive:
+                cause = inconclusive.cause
+                # The endpoint never told us whether it supports tool calling,
+                # so nothing is cached: the probe runs again on the next
+                # request, and this one fails the way any provider failure does.
+                LOGGER.warning(
+                    "native tool-calling probe inconclusive: %s; will retry on the next request",
+                    self._probe_failure_reason(cause),
+                )
+                raise classify_provider_error(cause)(str(cause)) from cause
             if probe_result is True:
+                self._native_probe_ran = True
                 self._native_tool_choice_resolved = mode
+                LOGGER.info("native tool-calling probe: mode=%s", mode)
                 return mode
             if isinstance(probe_result, Exception):
                 last_client_error = probe_result
+                last_reason = self._probe_failure_reason(probe_result)
+            else:
+                last_reason = _NO_TOOL_CALL_PROBE_REASON
 
+        self._native_probe_ran = True
         self._native_tool_choice_resolved = None
         if self.native_fallback_to_prompt:
+            LOGGER.warning(
+                "native tool-calling probe: mode=prompt, falling back to schema-in-prompt: %s",
+                last_reason,
+            )
             return None
         if last_client_error is not None:
             raise last_client_error
         raise RuntimeError("No compatible native tool-choice mode is available.")
 
     def _probe_native_mode(self, tool_choice_mode: str) -> bool | Exception:
+        """Ask the endpoint for one tool call and report what came back.
+
+        True means native tool calling works in this mode, False means the
+        endpoint answered without one, and a returned exception is a client
+        error that rules the mode out. A failure that says nothing about the
+        capability -- a timeout, a 5xx, a connection problem -- is raised as
+        ``_ProbeInconclusiveError`` instead, because inferring "no tool calling"
+        from a slow or unreachable endpoint is how the whole session ends up in
+        the wrong mode.
+        """
         probe_messages = [
             {"role": "system", "content": "Tool capability probe. Reply briefly."},
             {"role": "user", "content": "probe"},
@@ -229,9 +282,9 @@ class LLMClient:
             "model": self.model,
             "messages": probe_messages,
             "api_key": self.api_key,
-            "max_tokens": min(8, self.max_tokens),
+            "max_tokens": min(_PROBE_MAX_TOKENS, self.max_tokens),
             "temperature": 0.0,
-            "timeout": min(10.0, self.timeout_seconds),
+            "timeout": self.timeout_seconds,
             "num_retries": 0,
             **self.provider_settings,
             **_native_tool_call_kwargs(
@@ -243,10 +296,21 @@ class LLMClient:
             response = litellm.completion(**probe_kwargs)
             return _extract_native_tool_call(response)[0] is not None
         except Exception as exc:
+            if _is_inconclusive_probe_error(exc):
+                raise _ProbeInconclusiveError(exc) from exc
             status_code = _exception_status_code(exc)
             if status_code is not None and 400 <= status_code < 500:
                 return exc
             raise
+
+    def _probe_failure_reason(self, exc: Exception) -> str:
+        """Return a short, log-safe description of a failed probe."""
+        return f"{type(exc).__name__}: {_reason_preview(self._redact(str(exc)))}"
+
+    def _redact(self, text: str) -> str:
+        if not self.api_key:
+            return text
+        return text.replace(self.api_key, "[REDACTED]")
 
     def count_tokens(self, messages: list[dict[str, Any]]) -> int:
         """Estimate token usage for a message list."""
@@ -260,6 +324,41 @@ class LLMClient:
             )
         except Exception:
             return _heuristic_token_count(messages)
+
+
+class _ProbeInconclusiveError(Exception):
+    """Internal signal: a probe failed for a reason unrelated to tool support."""
+
+    def __init__(self, cause: Exception) -> None:
+        super().__init__(str(cause))
+        self.cause = cause
+
+
+def _is_inconclusive_probe_error(exc: Exception) -> bool:
+    """Whether a probe failure says nothing about native tool-call support.
+
+    A timeout (LiteLLM reports one as status 408, so a plain status check would
+    file it under "client error"), a rate limit (429 says the quota is spent,
+    not that the endpoint lacks tool calling), a server-side failure and a
+    connection-level failure all mean the question was never answered. Only a
+    real 4xx rejection or an intact reply carrying no tool call describes the
+    endpoint.
+    """
+    if isinstance(
+        exc,
+        litellm.Timeout
+        | litellm.RateLimitError
+        | litellm.APIConnectionError
+        | litellm.ServiceUnavailableError
+        | litellm.InternalServerError,
+    ):
+        return True
+    status_code = _exception_status_code(exc)
+    if status_code is None:
+        return True
+    if status_code in (408, 429):
+        return True
+    return status_code >= 500
 
 
 def classify_provider_error(exc: BaseException) -> type[LLMRuntimeError]:

@@ -95,10 +95,17 @@ llm:
   `forced_function`, `required`, `auto`, or `none`.
 - `native_probe`: when true, the first structured call probes the tool-choice
   modes once per session and caches the one the endpoint accepts, so an
-  unsupported mode costs one failed request rather than one per turn.
+  unsupported mode costs one failed request rather than one per turn. The probe
+  gets the configured `timeout_seconds` and a token budget wide enough for a
+  reasoning model to reach its tool call, and only a rejection or a reply
+  carrying no tool call counts as an answer: a timeout, a 5xx or a connection
+  failure is reported as a request error and probed again next turn rather than
+  being read as "this endpoint has no tool calling".
 - `native_fallback_to_prompt`: what happens when no native mode works. True
   falls back to schema-in-prompt; false surfaces the provider's error instead of
-  silently changing how the model is asked.
+  silently changing how the model is asked. The resolved mode is logged at INFO
+  and every fallback at WARNING with the reason, so a session that stops using
+  native tool calling says so.
 - `provider_settings`: extra keyword arguments passed straight to LiteLLM.
   Reserved names that the keys above already own (`model`, `api_key`,
   `max_tokens`, `temperature`, `timeout`, `num_retries`) are rejected at load.

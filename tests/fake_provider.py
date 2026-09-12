@@ -276,13 +276,20 @@ class _Handler(BaseHTTPRequestHandler):
         headers: dict[str, str] | None = None,
     ) -> None:
         payload = json.dumps(body).encode("utf-8")
-        self.send_response(status)
-        self.send_header("content-type", _JSON_CONTENT_TYPE)
-        self.send_header("content-length", str(len(payload)))
-        for key, value in (headers or {}).items():
-            self.send_header(key, value)
-        self.end_headers()
-        self.wfile.write(payload)
+        try:
+            self.send_response(status)
+            self.send_header("content-type", _JSON_CONTENT_TYPE)
+            self.send_header("content-length", str(len(payload)))
+            for key, value in (headers or {}).items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(payload)
+        except (BrokenPipeError, ConnectionResetError):
+            # The client hung up before the reply landed, which is exactly what
+            # a step that deliberately answers past the client's deadline looks
+            # like. That is the behaviour under test, not a server fault, so it
+            # is dropped rather than printed as a handler traceback.
+            return
 
 
 class FakeProviderHTTPServer(ThreadingHTTPServer):
