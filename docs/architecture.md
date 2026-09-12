@@ -91,7 +91,11 @@ it got no decision from. One recovery is allowed per task (a subagent is a
 separate agent and gets its own). A second consecutive overflow, or an overflow
 with nothing left to compact, ends the task with its own distinct reply rather
 than looping. Every other provider failure keeps the older behaviour: it becomes
-an observation the model sees, and the loop continues.
+an observation the model sees, and the loop continues. That tolerance is
+bounded: three consecutive provider failures (any turn the provider answers
+resets the count) end the task with a failed `done` naming the provider's own
+error, rather than spending every remaining iteration on a provider that is not
+answering and reporting the iteration limit as the cause.
 
 The running summary is not free-form prose: it is a sectioned Markdown
 checkpoint document with a fixed schema (Goal; Constraints & Preferences;

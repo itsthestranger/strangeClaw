@@ -520,6 +520,17 @@ class ContextOverflowError(AgentError):
     """
 
 
+class LLMRuntimeExhaustedError(AgentError):
+    """Raised when the provider failed on every one of several consecutive turns.
+
+    Observing one provider failure and trying again is right for a transient
+    fault. Doing it without a limit is not: an outage or an exhausted quota
+    outlives the run, so every remaining iteration buys another failed request
+    and the task is finally reported as having hit its iteration limit rather
+    than as the provider failure it actually was.
+    """
+
+
 # Final reply for a task stopped by an unrecoverable overflow. Deliberately
 # distinct from every other failure reply so an operator can tell "the context
 # would not fit" apart from a model or tool failure at a glance.
@@ -537,6 +548,26 @@ OVERFLOW_COMPACTION_STATUS = (
 # Events kept raw by a forced compaction. The immediately preceding turns are
 # what the next decision reasons from; everything older folds into the summary.
 _OVERFLOW_RAW_TAIL_EVENTS = 2
+
+# Consecutive provider failures the execution loop absorbs as observations
+# before it stops the task. Two retries are enough to ride out a blip; past that
+# the failure is a standing one (an outage, a daily quota), and further attempts
+# only spend the iteration budget on requests that cannot succeed. Deliberately
+# a constant and not a config key: it is a loop-safety floor, not a tuning knob.
+_MAX_CONSECUTIVE_LLM_RUNTIME_ERRORS = 3
+
+
+def _llm_runtime_exhausted_reply(error: LLMRuntimeError) -> str:
+    """Build the final reply for a task stopped by repeated provider failures.
+
+    Names the provider's own message, so the operator reads the cause ("daily
+    quota exceeded") rather than a loop statistic.
+    """
+    return (
+        f"The model provider failed {_MAX_CONSECUTIVE_LLM_RUNTIME_ERRORS} times in a row; "
+        "the task was stopped rather than retried until the iteration limit. "
+        f"Last provider error: {error.message}"
+    )
 
 
 class AgentTransport(Protocol):
@@ -664,6 +695,9 @@ class Agent:
         # One forced compaction per task. A subagent is a separate Agent instance,
         # so a child gets its own budget rather than inheriting a spent one.
         self._overflow_recovery_attempted = False
+        # Provider failures since the last turn that produced an answer. Reset
+        # per task, so the persistent loop starts each task with a clean count.
+        self._consecutive_llm_runtime_errors = 0
         # Important: do not call broker-backed _load_integrations() here.
         # In Fire mode, BrokerClient._call_fire() reads from the same transport
         # used for host task delivery; doing this before run_forever() can race
@@ -752,6 +786,7 @@ class Agent:
         self._history_summary = None
         self._history_summarized_count = 0
         self._overflow_recovery_attempted = False
+        self._consecutive_llm_runtime_errors = 0
         if self._skills.diagnostics():
             # Surfaces the same load summary `agent_list_skills` and the planning
             # prompt already carry, once per task, so a broken SKILL.md is visible
@@ -853,6 +888,17 @@ class Agent:
             # reply, rather than falling through to _run_task_guarded's opaque
             # "Internal error" net.
             self._emit_context_overflow_done(
+                goal=goal,
+                plan=plan,
+                history=history,
+                error=exc,
+            )
+            return
+        except LLMRuntimeExhaustedError as exc:
+            # Same shape as the overflow exit: the provider is not answering, so
+            # the task ends here naming that cause instead of burning the rest of
+            # the iteration budget on requests that cannot succeed.
+            self._emit_llm_runtime_exhausted_done(
                 goal=goal,
                 plan=plan,
                 history=history,
@@ -1131,7 +1177,7 @@ class Agent:
         retried = False
         while True:
             try:
-                return self._execution_decision(
+                decision = self._execution_decision(
                     goal=goal,
                     plan=plan,
                     history=history,
@@ -1147,11 +1193,22 @@ class Agent:
                 self._begin_overflow_recovery(exc, history=history)
                 retried = True
             except LLMRuntimeError as exc:
+                # Emitted first, so the journal shows every failure including the
+                # one that ends the task, and only then the terminal error.
                 history.append(self._emit_llm_runtime_error(exc))
+                self._consecutive_llm_runtime_errors += 1
+                if self._consecutive_llm_runtime_errors >= _MAX_CONSECUTIVE_LLM_RUNTIME_ERRORS:
+                    raise LLMRuntimeExhaustedError(_llm_runtime_exhausted_reply(exc)) from exc
                 return None
             except AgentError as exc:
+                # A malformed decision still means the provider answered, so the
+                # consecutive-failure count starts again from here.
                 history.append(self._emit_decision_parse_error(exc))
+                self._consecutive_llm_runtime_errors = 0
                 return None
+            else:
+                self._consecutive_llm_runtime_errors = 0
+                return decision
 
     def _begin_overflow_recovery(
         self,
@@ -1205,6 +1262,26 @@ class Agent:
     ) -> None:
         """End the task on an overflow that compaction could not fix."""
         LOGGER.warning("context overflow was not recoverable: %s", error)
+        self._send(
+            self._build_done_event(
+                goal=goal,
+                plan=plan,
+                history=history,
+                success=False,
+                reply=str(error),
+            )
+        )
+
+    def _emit_llm_runtime_exhausted_done(
+        self,
+        *,
+        goal: str,
+        plan: Any,
+        history: list[dict[str, Any]],
+        error: LLMRuntimeExhaustedError,
+    ) -> None:
+        """End the task after the provider failed on consecutive turns."""
+        LOGGER.warning("provider failed on consecutive turns; stopping the task: %s", error)
         self._send(
             self._build_done_event(
                 goal=goal,
