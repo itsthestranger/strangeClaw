@@ -193,12 +193,16 @@ class SubagentRunner:
                 "reply": str(done.get("reply", "")),
                 "state_summary": self._state_summary(done),
             }
-        status = "max_iterations" if done.get("reply") == MAX_ITERATIONS_REPLY else "child_failed"
+        # Prefix, not equality: the loop appends the cause it diagnosed (a
+        # repeated call, decision errors) to the reply, and that is still the
+        # iteration cap rather than a child failure of its own.
+        reply = str(done.get("reply", ""))
+        status = "max_iterations" if reply.startswith(MAX_ITERATIONS_REPLY) else "child_failed"
         return {
             **base,
             "success": False,
             "status": status,
-            "reply": str(done.get("reply", "")),
+            "reply": reply,
             "state_summary": self._state_summary(done),
         }
 

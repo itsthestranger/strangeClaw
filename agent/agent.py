@@ -446,9 +446,17 @@ _SUBAGENT_EVENTS_SUMMARY_MAX = 50
 # max_iterations and timeout_seconds (seconds), bounded by the configured caps.
 _SUBAGENT_MIN_OVERRIDE = 3
 
-# Final reply emitted when the execution loop exhausts its iteration budget.
-# Shared so the subagent runner can map this outcome to a `max_iterations` status.
+# Opening of the final reply emitted when the execution loop exhausts its
+# iteration budget. A diagnosed cause is appended to it, so the subagent runner
+# matches this as a prefix rather than as the whole reply.
 MAX_ITERATIONS_REPLY = "Stopped after reaching iteration limit."
+
+# Opening of the clarification shown to a user who can answer. It carries the
+# same appended cause as the reply above.
+MAX_ITERATIONS_CLARIFICATION = (
+    "I reached the maximum iteration limit before finishing. "
+    "Please clarify the goal or constraints."
+)
 _SPAWN_SUBAGENT_SCHEMA: dict[str, Any] = {
     "name": _SPAWN_SUBAGENT_TOOL_NAME,
     "description": (
@@ -505,6 +513,77 @@ def _decision_rejection_message(response: LLMResponse) -> str:
     if isinstance(reason, str) and reason.strip():
         return reason.strip()
     return DECISION_REJECTION_FALLBACK
+
+
+# Trailing actions inspected when the loop hits its iteration cap. Three in a
+# row is the shortest run that reads as a stuck loop rather than a coincidence.
+_ITERATION_CAP_TAIL_ACTIONS = 3
+# Bound on the error text quoted in the cap message, so it stays one sentence
+# and cannot carry a whole failed command's output into the user's reply.
+_ITERATION_CAP_ERROR_CHARS = 200
+
+
+def _action_signature(event: dict[str, Any]) -> str:
+    """Return a comparable identity for one action event: its tool plus args."""
+    return json.dumps(
+        [event.get("tool"), event.get("args")],
+        sort_keys=True,
+        default=str,
+        ensure_ascii=True,
+    )
+
+
+def _iteration_cap_error_excerpt(event: dict[str, Any]) -> str:
+    """Return the bounded, single-line ``stderr`` of one failed action event."""
+    text = ""
+    result = event.get("result")
+    if isinstance(result, dict) and isinstance(result.get("stderr"), str):
+        text = " ".join(str(result["stderr"]).split())
+    if not text:
+        return "(no error text)"
+    if len(text) > _ITERATION_CAP_ERROR_CHARS:
+        return text[:_ITERATION_CAP_ERROR_CHARS].rstrip() + "..."
+    return text
+
+
+def _iteration_cap_reason(history: list[dict[str, Any]]) -> str | None:
+    """Name why a run hit its iteration cap, read off the tail of its history.
+
+    A run that exhausts its budget is almost never a run that needed one more
+    turn: it is usually stuck repeating one call, or unable to get a usable
+    decision out of the model at all. Both are visible in the last few action
+    events, and saying which one happened turns "I ran out of turns" into
+    something an operator can act on.
+
+    Returns ``None`` when the tail shows neither pattern -- a run that was doing
+    different things and simply ran long needs no diagnosis beyond the cap. Only
+    ``action`` events are considered; messages and other entries are ignored.
+    """
+    actions = [
+        event for event in history if isinstance(event, dict) and event.get("type") == "action"
+    ]
+    if len(actions) < _ITERATION_CAP_TAIL_ACTIONS:
+        return None
+    tail = actions[-_ITERATION_CAP_TAIL_ACTIONS:]
+
+    # Checked before the repeat test, which these events would also satisfy:
+    # "no valid decision came back" is the more specific and more useful cause.
+    if all(event.get("tool") == _CONTROL_TOOL_DECISION_ERROR for event in tail):
+        return (
+            f"The last {_ITERATION_CAP_TAIL_ACTIONS} turns produced no valid decision. "
+            f"Last error: {_iteration_cap_error_excerpt(tail[-1])}"
+        )
+
+    tool = tail[0].get("tool")
+    if not isinstance(tool, str) or not tool:
+        return None
+    signature = _action_signature(tail[0])
+    if any(_action_signature(event) != signature for event in tail[1:]):
+        return None
+    return (
+        f"The last {_ITERATION_CAP_TAIL_ACTIONS} actions were identical calls to "
+        f"`{tool}`; the loop was not making progress."
+    )
 
 
 class AgentError(RuntimeError):
@@ -906,14 +985,17 @@ class Agent:
             )
             return
 
+        # Appended, never substituted: both messages keep their opening text, so
+        # the reply still reads as the iteration cap to whoever matches on it.
+        cause = _iteration_cap_reason(history)
+        suffix = f" {cause}" if cause else ""
+        if cause:
+            LOGGER.info("iteration cap reached: %s", cause)
         self._send(
             {
                 "type": "message",
                 "role": "clarification",
-                "content": (
-                    "I reached the maximum iteration limit before finishing. "
-                    "Please clarify the goal or constraints."
-                ),
+                "content": f"{MAX_ITERATIONS_CLARIFICATION}{suffix}",
             }
         )
         self._send(
@@ -922,7 +1004,7 @@ class Agent:
                 plan=plan,
                 history=history,
                 success=False,
-                reply=MAX_ITERATIONS_REPLY,
+                reply=f"{MAX_ITERATIONS_REPLY}{suffix}",
             )
         )
 
