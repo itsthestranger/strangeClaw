@@ -180,7 +180,6 @@ Pre-1.0 semantic versioning: minor versions may add features.
   `/tmp/strangeclaw-work` as well, so the first `file_write` or `workdir`
   naming either path failed on a missing directory. The entrypoint now creates
   all three roots at boot and the image ships `/workspace` alongside `/output`.
-
 - A provider failure during execution was retried without limit: each
   runtime error became an `agent_decision_error` observation and cost one
   iteration, so a daily-quota 429 arriving mid-run recorded twenty-odd
