@@ -44,7 +44,9 @@ scripts/patch_out.sh [--repo <dir>] [--out <dir>] [--base <ref>]
 
 Defaults: `--repo` is the current directory, `--out` is
 `${OUTPUT_DIR:-/output}/checkpoints`, and `--base` is the branch's upstream
-if one is configured, else the repository's root commit.
+if one is configured, else the repository's root commit -- or, if the
+repository has no commits at all yet, the new checkpoint commit itself,
+exported with `format-patch --root`.
 
 What it does:
 1. If there is any uncommitted work (staged, unstaged, or untracked), it is

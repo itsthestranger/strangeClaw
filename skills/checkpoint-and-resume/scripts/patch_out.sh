@@ -18,11 +18,14 @@
 #     patch file per commit into <out>/<UTC timestamp>/.
 #   - <base> defaults to the branch's configured upstream if one exists,
 #     else the repository's root commit (the first commit ever made,
-#     reachable from HEAD).
+#     reachable from HEAD). On an unborn HEAD (no commits at all yet) with
+#     no upstream, there is no root commit to diff against, so the
+#     checkpoint commit is exported directly with `format-patch --root`.
 #   - <out> defaults to ${OUTPUT_DIR:-/output}/checkpoints.
 #   - Exits non-zero with a clear message on stderr if <repo> is not a git
 #     repository, or if there is nothing to checkpoint (a clean working tree
-#     with no commits ahead of <base>).
+#     with no commits ahead of <base>, or -- on an unborn HEAD -- a clean
+#     working tree with no commits at all).
 #
 # If the repository has no user.name/user.email configured (local or
 # global -- e.g. a bare VM), the commit that captures WIP is made with a
@@ -84,12 +87,25 @@ fi
 
 TIMESTAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 
+UNBORN=0
+if ! "${GIT[@]}" rev-parse --verify -q HEAD >/dev/null 2>&1; then
+  UNBORN=1
+fi
+
 if [ -z "$BASE" ]; then
   if UPSTREAM="$("${GIT[@]}" rev-parse --abbrev-ref --symbolic-full-name '@{u}' 2>/dev/null)"; then
     BASE="$UPSTREAM"
-  else
+  elif [ "$UNBORN" -eq 0 ]; then
     BASE="$("${GIT[@]}" rev-list --max-parents=0 HEAD | tail -n1)"
   fi
+  # else: HEAD is unborn and has no upstream, so there is no root commit to
+  # diff against yet. ROOT_MODE (below) exports the checkpoint commit with
+  # `format-patch --root` instead of a `<base>..<head>` range.
+fi
+
+ROOT_MODE=0
+if [ -z "$BASE" ]; then
+  ROOT_MODE=1
 fi
 
 ORIGINAL_POINT="$("${GIT[@]}" symbolic-ref -q --short HEAD || true)"
@@ -97,10 +113,29 @@ if [ -z "$ORIGINAL_POINT" ]; then
   ORIGINAL_POINT="$("${GIT[@]}" rev-parse HEAD)"
 fi
 
+# Checking out an unborn branch by name fails (its ref does not exist until
+# it has a commit), so restoring it means pointing HEAD's symbolic ref back
+# at the branch name directly and resetting the index/worktree to the empty
+# state it had before the checkpoint commit -- rather than `git checkout`.
+restore_original_point() {
+  if [ "$UNBORN" -eq 1 ]; then
+    "${GIT[@]}" symbolic-ref HEAD "refs/heads/${ORIGINAL_POINT}"
+    "${GIT[@]}" read-tree --empty
+    "${GIT[@]}" clean -fdq
+  else
+    "${GIT[@]}" checkout -q "$ORIGINAL_POINT"
+  fi
+}
+
 HAS_CHANGES=1
 if "${GIT[@]}" diff --quiet && "${GIT[@]}" diff --cached --quiet \
   && [ -z "$("${GIT[@]}" ls-files --others --exclude-standard)" ]; then
   HAS_CHANGES=0
+fi
+
+if [ "$HAS_CHANGES" -eq 0 ] && [ "$UNBORN" -eq 1 ]; then
+  echo "patch_out.sh: nothing to checkpoint (no commits, clean working tree)" >&2
+  exit 1
 fi
 
 CHECKPOINT_BRANCH="checkpoint/${TIMESTAMP}"
@@ -119,11 +154,15 @@ else
   HEAD_REF="$("${GIT[@]}" rev-parse HEAD)"
 fi
 
-AHEAD_COUNT="$("${GIT[@]}" rev-list --count "${BASE}..${HEAD_REF}")"
+if [ "$ROOT_MODE" -eq 1 ]; then
+  AHEAD_COUNT="$("${GIT[@]}" rev-list --count "$HEAD_REF")"
+else
+  AHEAD_COUNT="$("${GIT[@]}" rev-list --count "${BASE}..${HEAD_REF}")"
+fi
 
 if [ "$AHEAD_COUNT" -eq 0 ]; then
   if [ "$HAS_CHANGES" -eq 1 ]; then
-    "${GIT[@]}" checkout -q "$ORIGINAL_POINT"
+    restore_original_point
     "${GIT[@]}" branch -q -D "$CHECKPOINT_BRANCH"
   fi
   echo "patch_out.sh: nothing to checkpoint (clean tree, no commits ahead of ${BASE})" >&2
@@ -133,10 +172,14 @@ fi
 OUT_SUBDIR="${OUT}/${TIMESTAMP}"
 mkdir -p "$OUT_SUBDIR"
 
-PRODUCED="$("${GIT[@]}" format-patch --output-directory "$OUT_SUBDIR" "${BASE}..${HEAD_REF}")"
+if [ "$ROOT_MODE" -eq 1 ]; then
+  PRODUCED="$("${GIT[@]}" format-patch --root --output-directory "$OUT_SUBDIR" "$HEAD_REF")"
+else
+  PRODUCED="$("${GIT[@]}" format-patch --output-directory "$OUT_SUBDIR" "${BASE}..${HEAD_REF}")"
+fi
 
 if [ "$HAS_CHANGES" -eq 1 ]; then
-  "${GIT[@]}" checkout -q "$ORIGINAL_POINT"
+  restore_original_point
 fi
 
 echo "$PRODUCED"
