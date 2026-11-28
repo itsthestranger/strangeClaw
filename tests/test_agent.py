@@ -2498,6 +2498,79 @@ def test_agent_activate_skill_enforces_the_max_activated_cap(tmp_path: Path) -> 
     assert sorted(payloads[-1]["activated_skills"]) == ["demo"]
 
 
+def _capped_config(skills_root: Path, max_activated: int) -> dict[str, Any]:
+    return {
+        "llm": {"model": "fake/model", "api_key": "fake-key"},
+        "skills": {"directory": str(skills_root), "max_activated": max_activated},
+    }
+
+
+def test_planning_cap_refuses_an_unknown_name_past_the_limit_without_replanning(
+    tmp_path: Path,
+) -> None:
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+    _build_temp_skill(skills_root, name="demo")
+    _build_temp_skill(skills_root, name="extra")
+
+    scripted_llm = ScriptedLLM(
+        responses=[
+            _plan_response(["demo", "extra", "missing"]),
+            _action_response("agent_done", {"reply": "ok"}),
+        ]
+    )
+
+    events = _run_agent(
+        scripted_llm=scripted_llm,
+        skills_root=skills_root,
+        agent_config=_capped_config(skills_root, 2),
+    )
+
+    # The limit is checked before the lookup, as in agent_activate_skill: a name
+    # with no slot left is refused, not looked up, so it costs no re-plan.
+    assert len([e for e in events if e.get("role") == "plan"]) == 1
+    assert not any("Unknown referenced skill" in str(e.get("content")) for e in events)
+    refusals = _actions(events, "agent_activate_skill")
+    assert [r["args"] for r in refusals] == [{"skill": "missing"}]
+    assert "the limit is 2" in refusals[0]["result"]["stderr"]
+    payloads = _execution_payloads(scripted_llm)
+    assert list(payloads[0]["activated_skills"]) == ["demo", "extra"]
+    assert payloads[0]["plan"]["referenced_skills"] == ["demo", "extra"]
+
+
+def test_planning_cap_applies_to_the_unknown_skill_replan(tmp_path: Path) -> None:
+    skills_root = tmp_path / "skills"
+    skills_root.mkdir(parents=True, exist_ok=True)
+    for name in ("demo", "extra", "third"):
+        _build_temp_skill(skills_root, name=name)
+
+    scripted_llm = ScriptedLLM(
+        responses=[
+            # The unknown name would get the second slot, so it re-plans as before
+            # and never takes a slot itself.
+            _plan_response(["demo", "missing", "extra"]),
+            _plan_response(["extra", "demo", "third"]),
+            _action_response("agent_done", {"reply": "ok"}),
+        ]
+    )
+
+    events = _run_agent(
+        scripted_llm=scripted_llm,
+        skills_root=skills_root,
+        agent_config=_capped_config(skills_root, 2),
+    )
+
+    assert len([e for e in events if e.get("role") == "plan"]) == 2
+    assert any("Unknown referenced skill 'missing'" in str(e.get("content")) for e in events)
+    # Only the accepted plan's left-out name is refused, once.
+    refusals = _actions(events, "agent_activate_skill")
+    assert [r["args"] for r in refusals] == [{"skill": "third"}]
+    payloads = _execution_payloads(scripted_llm)
+    assert list(payloads[0]["activated_skills"]) == ["extra", "demo"]
+    assert payloads[0]["plan"]["referenced_skills"] == ["extra", "demo"]
+    assert events[-1]["state"]["plan"]["referenced_skills"] == ["extra", "demo"]
+
+
 def test_agent_mid_task_activation_survives_a_replan(tmp_path: Path) -> None:
     skills_root = tmp_path / "skills"
     skills_root.mkdir(parents=True, exist_ok=True)

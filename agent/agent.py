@@ -991,6 +991,9 @@ class Agent:
                     history=history,
                 )
                 plan = outcome["plan"]
+                # Observed ahead of a replan's activation, so the refusal of a skill
+                # the new plan has no slot for follows the replan request in history.
+                self._observe(history=history, observation=outcome["observation"])
                 if outcome.get("replanned"):
                     plan = self._normalize_plan(plan, goal=goal)
                     # Same dict object, refilled in place: mid-task activations
@@ -1002,7 +1005,6 @@ class Agent:
                         history=history,
                         activated=activated_skills,
                     )
-                self._observe(history=history, observation=outcome["observation"])
                 if outcome["done"]:
                     return
         except ContextOverflowError as exc:
@@ -1246,7 +1248,7 @@ class Agent:
         history: list[dict[str, Any]],
         activated: dict[str, dict[str, Any]] | None = None,
     ) -> tuple[dict[str, Any], dict[str, dict[str, Any]]]:
-        """Activate the plan's skills plus anything activated mid-task.
+        """Activate the plan's skills plus anything activated mid-task, up to the limit.
 
         ``activated`` lets a caller hand in the dict the execution loop is
         already passing around: it is refilled in place and returned, so the
@@ -1254,6 +1256,16 @@ class Agent:
         mutates. Names activated mid-task are merged back in (and written into
         the plan) so an ``agent_replan`` -- which asks the model for a brand-new
         plan -- cannot silently drop them.
+
+        The activated set never exceeds ``skills.max_activated``. Mid-task
+        activations take their slots first, so a replan cannot evict them; the
+        plan's own names fill the rest in plan order. As in
+        ``agent_activate_skill``, the limit is checked before a name is looked
+        up, so an unknown name only triggers the re-plan when it would have
+        been given a slot, and never takes one. Each name left out is refused
+        with the ``agent_activate_skill`` limit text, as a refused
+        ``agent_activate_skill`` action appended to ``history``, and dropped
+        from ``plan["referenced_skills"]``.
         """
         target: dict[str, dict[str, Any]] = {} if activated is None else activated
         current_plan = plan
@@ -1266,10 +1278,17 @@ class Agent:
                     "due to unknown referenced_skills."
                 )
             refs = self._merge_mid_task_refs(current_plan)
+            by_priority = [name for name in refs if name in self._mid_task_activated] + [
+                name for name in refs if name not in self._mid_task_activated
+            ]
             resolved: dict[str, dict[str, Any]] = {}
+            refused: list[str] = []
             activation_error: str | None = None
-            for name in refs:
+            for name in by_priority:
                 skill_name = name.strip()
+                if len(resolved) >= self._skills_max_activated:
+                    refused.append(skill_name)
+                    continue
                 try:
                     resolved[skill_name] = self._skills.get_doc(skill_name)
                 except SkillsError as exc:
@@ -1279,8 +1298,19 @@ class Agent:
                     )
                     break
             if activation_error is None:
+                # Kept in the merged order (plan first, then mid-task), so a plan
+                # within the limit reads exactly as it did before the cap.
+                kept = [name for name in refs if name in resolved]
+                current_plan["referenced_skills"] = kept
                 target.clear()
-                target.update(resolved)
+                target.update((name, resolved[name]) for name in kept)
+                for skill_name in refused:
+                    refusal = self._emit_control_action_error(
+                        tool=_CONTROL_TOOL_ACTIVATE_SKILL,
+                        args={"skill": skill_name},
+                        message=self._activation_limit_message(len(target)),
+                    )
+                    self._observe(history=history, observation=refusal)
                 return current_plan, target
 
             self._send({"type": "message", "role": "status", "content": activation_error})
@@ -1860,12 +1890,7 @@ class Agent:
             error_event = self._emit_control_action_error(
                 tool=_CONTROL_TOOL_ACTIVATE_SKILL,
                 args={"skill": skill_name},
-                message=(
-                    f"Skill activation denied: {len(activated_skills)} skills are already "
-                    f"activated and the limit is {self._skills_max_activated} "
-                    "(skills.max_activated). Work with the activated skills, or replan "
-                    "with a smaller set."
-                ),
+                message=self._activation_limit_message(len(activated_skills)),
             )
             return {"done": False, "plan": current_plan, "observation": error_event}
 
@@ -1896,6 +1921,19 @@ class Agent:
                 f"from the next turn on. Bundled files readable with "
                 f"agent_read_skill_file: {manifest}"
             ),
+        )
+
+    def _activation_limit_message(self, active_count: int) -> str:
+        """Return the refusal for an activation past ``skills.max_activated``.
+
+        One wording for both routes that can reach the limit: an
+        ``agent_activate_skill`` call and the plan's ``referenced_skills``.
+        """
+        return (
+            f"Skill activation denied: {active_count} skills are already "
+            f"activated and the limit is {self._skills_max_activated} "
+            "(skills.max_activated). Work with the activated skills, or replan "
+            "with a smaller set."
         )
 
     def _emit_activate_skill_action(
@@ -2421,6 +2459,8 @@ class Agent:
             "",
             "Return JSON with keys: goal (string), steps (array of strings), "
             "referenced_skills (array of skill names, may be empty).",
+            f"List at most {self._skills_max_activated} skills in referenced_skills "
+            "(skills.max_activated).",
         ]
         if feedback:
             prompt_lines.extend(["", f"User feedback for re-plan:\n{feedback}"])
