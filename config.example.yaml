@@ -171,7 +171,7 @@ host_services:
   max_frame_bytes: 4194304
 
 context:
-  token_budget: 4000
+  token_budget: 16000
   summary_threshold: 10
   # max_output_chars moved to shell.max_output_chars. The old key is still
   # accepted for one release: it warns and maps onto the new one.

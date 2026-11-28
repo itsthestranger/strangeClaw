@@ -1913,7 +1913,7 @@ def _coerce_agent_config_template(
             "approval_mode": "review",
             "max_iterations": 50,
             "context": {
-                "token_budget": 4000,
+                "token_budget": 16000,
                 "summary_threshold": 10,
             },
             "shell": {
@@ -2040,7 +2040,7 @@ def _sanitize_agent_config_for_mmds(config: Mapping[str, Any]) -> dict[str, Any]
         context = dict(context_raw)
     else:
         context = {}
-    context.setdefault("token_budget", 4000)
+    context.setdefault("token_budget", 16000)
     context.setdefault("summary_threshold", 10)
 
     host_services_raw = config.get("host_services")

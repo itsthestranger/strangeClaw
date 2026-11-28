@@ -2239,7 +2239,8 @@ def test_execution_prompt_now_is_stable_across_budget_trimming(
     )
     payload = json.loads(messages[1]["content"])
 
-    assert payload["recent_history"] == []
+    # Still over budget with only the newest entry left, which is never dropped.
+    assert payload["recent_history"] == [{"type": "action", "idx": 2}]
     assert payload["now"]["iso"] == "2026-09-09T00:00:01+00:00"
 
 

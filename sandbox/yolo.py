@@ -34,7 +34,7 @@ class YoloSandbox:
         skills_dir: str = "./skills",
         max_iterations: int = 50,
         output_dir: str | None = None,
-        token_budget: int = 4000,
+        token_budget: int = 16000,
         summary_threshold: int = 10,
         llm_runtime: LLMRuntime | None = None,
     ) -> None:

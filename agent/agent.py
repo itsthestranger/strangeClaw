@@ -39,6 +39,10 @@ LOGGER = logging.getLogger(__name__)
 # The guest falls back to UTC rather than failing when the host sent no zone
 # name, or one this rootfs's tz database cannot load.
 DEFAULT_TIMEZONE = "UTC"
+# Used when no `context.token_budget` is configured. The execution prompt's
+# fixed part (system prompt, plan, tool definitions) is already ~3,500 tokens
+# with no history, so the budget has to leave room for history on top of it.
+DEFAULT_TOKEN_BUDGET = 16000
 # Locale-independent: `%A` would follow LC_TIME, and the prompt must read the
 # same on every host.
 _WEEKDAY_NAMES = (
@@ -683,7 +687,7 @@ class Agent:
         max_iterations: int = 50,
         output_dir: str = "/output",
         agent_config_path: str = "/run/strangeclaw/config.json",
-        token_budget: int = 4000,
+        token_budget: int = DEFAULT_TOKEN_BUDGET,
         summary_threshold: int = 10,
         max_output_total_bytes: int = 10 * 1024 * 1024,
         llm_runtime: LLMRuntime | None = None,
@@ -2347,14 +2351,28 @@ class Agent:
         history: list[dict[str, Any]],
         activated_skills: dict[str, dict[str, Any]],
     ) -> list[dict[str, str]]:
-        """Build execution-phase messages, enforcing token budget."""
+        """Build execution-phase messages, trimming history to the token budget.
+
+        Over budget, the oldest raw entries are dropped first, then the summary.
+        The newest entry, the observation the next decision depends on, is never
+        dropped: if the prompt is still over budget with only that entry left,
+        it is sent anyway, and a provider that rejects it raises
+        ``LLMContextOverflowError``, which the overflow recovery handles.
+        """
         recent_history = self._recent_history(history)
         summary = self._history_summary or ""
+        # Entries the summary stands for: everything before the raw tail.
+        summarized_entries = len(history) - len(recent_history)
+        available_entries = len(recent_history)
+        summary_dropped = False
         # One reading per turn: the budget-trimming loop below rebuilds the
         # payload, and `now` must not drift between those attempts.
         now = self.now_block()
+        first_token_count: int | None = None
 
         while True:
+            dropped_entries = available_entries - len(recent_history)
+            elided_entries = dropped_entries + (summarized_entries if summary_dropped else 0)
             user_payload = {
                 "goal": goal,
                 "now": now,
@@ -2363,6 +2381,10 @@ class Agent:
                 "tool_schemas": self._execution_action_surface,
                 "activated_skills": activated_skills,
                 "history_summary": summary,
+                # Present only after trimming: how many earlier history entries
+                # the model sees neither raw nor through history_summary, so a
+                # gap reads as a gap and not as the start of the task.
+                **({"elided_history_entries": elided_entries} if elided_entries else {}),
                 "recent_history": recent_history,
                 "output_instruction": f"Place any files for the user in {self._output_dir}/.",
             }
@@ -2380,15 +2402,32 @@ class Agent:
                 token_count = self._require_llm().count_tokens(messages)
             except LLMRuntimeError:
                 token_count = _estimate_message_tokens(messages)
+            if first_token_count is None:
+                first_token_count = token_count
             if token_count <= self._token_budget:
-                return messages
-            if recent_history:
+                break
+            if len(recent_history) > 1:
                 recent_history = recent_history[1:]
                 continue
             if summary:
                 summary = ""
+                summary_dropped = True
                 continue
-            return messages
+            break
+
+        if dropped_entries or summary_dropped or token_count > self._token_budget:
+            LOGGER.warning(
+                "execution prompt over token_budget %d (%d tokens): dropped %d of %d "
+                "history entries%s; sending %d tokens%s",
+                self._token_budget,
+                first_token_count,
+                dropped_entries,
+                available_entries,
+                " and the history summary" if summary_dropped else "",
+                token_count,
+                ", still over budget" if token_count > self._token_budget else "",
+            )
+        return messages
 
     def _recent_history(self, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """Return the raw tail of history, folding anything older into the summary.
@@ -2750,7 +2789,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--vsock-port", type=int, default=None, help="Guest vsock listen port.")
     parser.add_argument("--skills-dir", type=str, default="/opt/strangeclaw/skills")
     parser.add_argument("--max-iterations", type=int, default=50)
-    parser.add_argument("--token-budget", type=int, default=4000)
+    parser.add_argument("--token-budget", type=int, default=DEFAULT_TOKEN_BUDGET)
     parser.add_argument("--summary-threshold", type=int, default=10)
     parser.add_argument("--output-dir", type=str, default="/output")
     parser.add_argument("--agent-config-path", type=str, default="/run/strangeclaw/config.json")
