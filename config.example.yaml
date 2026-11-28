@@ -37,7 +37,11 @@ llm:
   # - native: use provider tool/function-calling when supported.
   # - prompt: force schema-in-prompt parsing fallback.
   structured_output: native
-  native_tool_choice: required   # forced_function | required | auto | none
+  # auto lets the model decide (and think) before its one tool call; current
+  # frontier models need it, and some reject forced calls outright. required or
+  # forced_function force a call, for small models that will not call a tool
+  # otherwise; a rejected forced mode is retried as auto by the probe.
+  native_tool_choice: auto       # auto | required | forced_function | none
   native_fallback_to_prompt: true
   native_probe: true             # probe native compatibility once per session
 

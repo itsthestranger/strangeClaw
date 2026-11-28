@@ -15,7 +15,7 @@ from typing import Any
 import litellm
 import pytest
 
-from agent.llm import ONE_DECISION_RULE, _exception_status_code
+from agent.llm import _PROBE_USER_MESSAGE, ONE_DECISION_RULE, _exception_status_code
 from agent.llm_types import LLMContextOverflowError, LLMRuntimeError
 from tests.fake_provider import (
     FakeProviderServer,
@@ -83,7 +83,7 @@ def test_native_tool_call_is_extracted_and_request_carries_tool_choice(
     assert response.action_error is None
 
     body = fake_provider.requests[0].body
-    assert body["tool_choice"] == "required"
+    assert body["tool_choice"] == "auto"
     tool_names = [entry["function"]["name"] for entry in body["tools"]]
     assert tool_names == ["submit_tool_call"]
 
@@ -215,7 +215,7 @@ def test_native_probe_resolves_tool_choice_before_the_real_call(
     assert response.action.tool == "shell"
 
     probe_request, real_request = fake_provider.requests
-    assert probe_request.last_message_content("user") == "probe"
+    assert probe_request.last_message_content("user") == _PROBE_USER_MESSAGE
     assert probe_request.body["tool_choice"] == "required"
     assert real_request.body["tool_choice"] == "required"
     assert real_request.last_message_content("user") == "do the thing"

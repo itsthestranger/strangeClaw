@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 
+from agent.llm import _PROBE_USER_MESSAGE
 from tests.fake_provider import (
     FakeProviderServer,
     ProviderResponse,
@@ -54,7 +55,7 @@ def _only_temperature_one(request: RecordedRequest, state: ProviderState) -> Pro
             "`temperature` may only be set to 1 for this model",
             code="invalid_request_error",
         )
-    if "tools" in request.body and request.last_message_content("user") == "probe":
+    if "tools" in request.body and request.last_message_content("user") == _PROBE_USER_MESSAGE:
         return tool_call_response("submit_tool_call", {"tool": "probe", "args": {}})
     return tool_call_response("shell", {"command": "printf probed"})
 
@@ -75,7 +76,7 @@ def test_probe_request_carries_the_configured_temperature(
     client.complete(_messages(), ACTION_SCHEMA)
 
     probe, real_request = fake_provider.requests[0], fake_provider.requests[1]
-    assert probe.last_message_content("user") == "probe"
+    assert probe.last_message_content("user") == _PROBE_USER_MESSAGE
     assert probe.body["temperature"] == temperature
     assert probe.body["temperature"] == real_request.body["temperature"]
 
@@ -97,12 +98,12 @@ def test_endpoint_accepting_only_temperature_one_stays_in_native_mode(
 
     assert response.action is not None
     assert response.action.tool == "shell"
-    assert client._native_tool_choice_resolved == "required"
+    assert client._native_tool_choice_resolved == "auto"
 
     assert len(fake_provider.requests) == 2
     real_request = fake_provider.requests[1]
     assert "tools" in real_request.body
-    assert real_request.body["tool_choice"] == "required"
+    assert real_request.body["tool_choice"] == "auto"
 
     messages = [record.getMessage() for record in caplog.records]
     assert not any("falling back to schema-in-prompt" in message for message in messages)

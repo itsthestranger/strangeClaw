@@ -41,6 +41,13 @@ _PROBE_MAX_TOKENS = 256
 # signal; every other failure is about the request, not the capability.
 _NO_TOOL_CALL_PROBE_REASON = "no tool call in probe reply"
 
+# The probe's whole conversation. It names the probe tool and asks for the call
+# outright: under `tool_choice: auto` a model told only "probe" may answer in
+# text, and that reply would be misread as "this endpoint has no native tool
+# calling".
+_PROBE_SYSTEM_MESSAGE = "Tool-calling capability check. Answer only with a tool call."
+_PROBE_USER_MESSAGE = 'Call the submit_tool_call tool once with {"tool": "probe", "args": {}}.'
+
 # Lower-cased fragments that identify a context-window rejection in a provider
 # error message. Providers disagree on wording and only some of them set a
 # machine-readable code, so message matching is the portable half of the test.
@@ -68,7 +75,7 @@ class LLMClient:
         max_retries: int = 2,
         provider_settings: dict[str, Any] | None = None,
         structured_output: str = "native",
-        native_tool_choice: str = "required",
+        native_tool_choice: str = "auto",
         native_fallback_to_prompt: bool = True,
         native_probe: bool = True,
     ) -> None:
@@ -85,6 +92,7 @@ class LLMClient:
         self.native_probe = native_probe
         self._native_tool_choice_resolved: str | None = None
         self._native_probe_ran = False
+        self._parallel_tool_calls_supported: bool | None = None
 
         disallowed_keys = {
             "model",
@@ -142,7 +150,7 @@ class LLMClient:
             max_retries=int(config.get("max_retries", 2)),
             provider_settings=parsed_provider_settings,
             structured_output=str(config.get("structured_output", "native")),
-            native_tool_choice=str(config.get("native_tool_choice", "required")),
+            native_tool_choice=str(config.get("native_tool_choice", "auto")),
             native_fallback_to_prompt=bool(config.get("native_fallback_to_prompt", True)),
             native_probe=bool(config.get("native_probe", True)),
         )
@@ -177,10 +185,7 @@ class LLMClient:
                 else:
                     response_action_mode = "native"
                     completion_kwargs.update(
-                        _native_tool_call_kwargs(
-                            action_schema,
-                            tool_choice_mode=native_tool_choice,
-                        )
+                        self._native_request_kwargs(action_schema, native_tool_choice)
                     )
             else:
                 response_action_mode = "prompt"
@@ -221,7 +226,7 @@ class LLMClient:
         outcome is logged: the resolved mode at INFO, a fallback at WARNING with
         the reason that caused it.
         """
-        configured_mode = _required_action_tool_choice_mode(self.native_tool_choice)
+        configured_mode = _action_tool_choice_mode(self.native_tool_choice)
         if not self.native_probe:
             return configured_mode
         if self._native_probe_ran:
@@ -230,8 +235,22 @@ class LLMClient:
         modes_to_try = _native_tool_choice_probe_order(configured_mode)
         last_client_error: Exception | None = None
         last_reason = _NO_TOOL_CALL_PROBE_REASON
+        previous: tuple[str, bool | Exception] | None = None
 
         for mode in modes_to_try:
+            if previous is not None:
+                previous_mode, previous_result = previous
+                if mode == "auto" and not isinstance(previous_result, Exception):
+                    # The endpoint accepted a forced request and the model still
+                    # made no call; asking less firmly will not produce one. Only
+                    # a rejection of forcing itself says `auto` may work.
+                    break
+                LOGGER.warning(
+                    "native tool-calling probe: mode=%s ruled out, trying mode=%s: %s",
+                    previous_mode,
+                    mode,
+                    last_reason,
+                )
             try:
                 probe_result = self._probe_native_mode(mode)
             except _ProbeInconclusiveError as inconclusive:
@@ -254,6 +273,7 @@ class LLMClient:
                 last_reason = self._probe_failure_reason(probe_result)
             else:
                 last_reason = _NO_TOOL_CALL_PROBE_REASON
+            previous = (mode, probe_result)
 
         self._native_probe_ran = True
         self._native_tool_choice_resolved = None
@@ -279,8 +299,8 @@ class LLMClient:
         the wrong mode.
         """
         probe_messages = [
-            {"role": "system", "content": "Tool capability probe. Reply briefly."},
-            {"role": "user", "content": "probe"},
+            {"role": "system", "content": _PROBE_SYSTEM_MESSAGE},
+            {"role": "user", "content": _PROBE_USER_MESSAGE},
         ]
         probe_kwargs: dict[str, Any] = {
             "model": self.model,
@@ -291,10 +311,7 @@ class LLMClient:
             "timeout": self.timeout_seconds,
             "num_retries": 0,
             **self.provider_settings,
-            **_native_tool_call_kwargs(
-                _probe_action_schema(),
-                tool_choice_mode=tool_choice_mode,
-            ),
+            **self._native_request_kwargs(_probe_action_schema(), tool_choice_mode),
         }
         try:
             response = litellm.completion(**probe_kwargs)
@@ -306,6 +323,43 @@ class LLMClient:
             if status_code is not None and 400 <= status_code < 500:
                 return exc
             raise
+
+    def _native_request_kwargs(
+        self,
+        action_schema: dict[str, Any] | list[dict[str, Any]],
+        tool_choice_mode: str,
+    ) -> dict[str, Any]:
+        """Return the tool definitions, tool choice and single-call flag for one request.
+
+        Every native request asks for at most one tool call when the provider
+        can be told so: the loop accepts exactly one decision per turn, and
+        saying that up front beats rejecting a parallel batch after the model
+        has spent a turn producing it. Where the flag cannot be sent, the
+        "You emitted N tool calls" rejection remains the backstop.
+        """
+        kwargs = _native_tool_call_kwargs(action_schema, tool_choice_mode=tool_choice_mode)
+        if self._supports_parallel_tool_calls():
+            kwargs["parallel_tool_calls"] = False
+        return kwargs
+
+    def _supports_parallel_tool_calls(self) -> bool:
+        """Whether this client's provider accepts ``parallel_tool_calls``; cached, logged once."""
+        if self._parallel_tool_calls_supported is None:
+            supported = _provider_supports_parallel_tool_calls(self.model, self.provider_settings)
+            self._parallel_tool_calls_supported = supported
+            if supported:
+                LOGGER.info(
+                    "native tool calls: sending parallel_tool_calls=false for model=%s",
+                    self.model,
+                )
+            else:
+                LOGGER.info(
+                    "native tool calls: not sending parallel_tool_calls for model=%s, "
+                    "which LiteLLM does not report as supporting it; a reply with "
+                    "several tool calls is still rejected",
+                    self.model,
+                )
+        return self._parallel_tool_calls_supported
 
     def _probe_failure_reason(self, exc: Exception) -> str:
         """Return a short, log-safe description of a failed probe."""
@@ -457,14 +511,56 @@ def _native_tool_call_kwargs(
 
 
 def _native_tool_choice_probe_order(configured_mode: str) -> list[str]:
-    modes = [configured_mode]
+    """Return the tool-choice modes the probe tries, most forceful first.
+
+    The configured mode always comes first. A forced mode steps down through
+    the less forceful ones to ``auto``, because some models reject forcing a
+    call outright -- Anthropic's Opus 5.5, Sonnet 5.5 and Fable answer a forced
+    choice with HTTP 400 -- while calling tools perfectly well when left to
+    choose. Below ``auto`` lies only schema-in-prompt.
+    """
     if configured_mode == "forced_function":
-        modes.append("required")
-    deduped: list[str] = []
-    for mode in modes:
-        if mode not in deduped:
-            deduped.append(mode)
-    return deduped
+        return ["forced_function", "required", "auto"]
+    if configured_mode == "required":
+        return ["required", "auto"]
+    return [configured_mode]
+
+
+def _provider_supports_parallel_tool_calls(
+    model: str,
+    provider_settings: dict[str, Any],
+) -> bool:
+    """Whether LiteLLM will pass ``parallel_tool_calls`` through for this model.
+
+    The provider is resolved the way ``litellm.completion`` resolves it -- from
+    the model prefix, a ``custom_llm_provider`` and the ``api_base`` -- so the
+    answer is about the request that is actually sent. ``allowed_openai_params``
+    is LiteLLM's own override for a parameter its table does not list. Anything
+    short of a definite yes counts as no: LiteLLM refuses an unsupported
+    parameter before sending anything, with a 400 the probe would read as "no
+    native tool calling", so guessing wrong costs far more than leaving the
+    flag out.
+    """
+    allowed = provider_settings.get("allowed_openai_params")
+    if isinstance(allowed, list) and "parallel_tool_calls" in allowed:
+        return True
+    custom_llm_provider = provider_settings.get("custom_llm_provider")
+    api_base = provider_settings.get("api_base") or provider_settings.get("base_url")
+    try:
+        resolved_model, provider, _, _ = litellm.get_llm_provider(
+            model=model,
+            custom_llm_provider=(
+                custom_llm_provider if isinstance(custom_llm_provider, str) else None
+            ),
+            api_base=api_base if isinstance(api_base, str) else None,
+        )
+        supported = litellm.get_supported_openai_params(
+            model=resolved_model,
+            custom_llm_provider=provider,
+        )
+    except Exception:
+        return False
+    return isinstance(supported, list) and "parallel_tool_calls" in supported
 
 
 def _probe_action_schema() -> dict[str, Any]:
@@ -669,10 +765,16 @@ def _action_from_dict(payload: Any) -> ToolCall | None:
     return ToolCall(tool=tool, args=args, reason=reason)
 
 
-def _required_action_tool_choice_mode(configured_mode: str) -> str:
-    if configured_mode in {"required", "forced_function"}:
-        return configured_mode
-    return "required"
+def _action_tool_choice_mode(configured_mode: str) -> str:
+    """Return the tool-choice mode an action call is sent with.
+
+    The configured mode passes through, except ``none``: it would tell the
+    provider not to call a tool on a request whose only valid answer is a tool
+    call, so it is sent as ``required`` instead.
+    """
+    if configured_mode == "none":
+        return "required"
+    return configured_mode
 
 
 def _extract_usage(response: Any) -> dict[str, int] | None:

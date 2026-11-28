@@ -568,7 +568,7 @@ def test_native_probe_can_fallback_to_prompt_when_native_is_unavailable(
 
     def fake_completion(**kwargs: Any) -> dict[str, Any]:
         calls.append(kwargs)
-        if len(calls) <= 2:
+        if len(calls) <= 3:
             raise _FakeClientError("bad request", status_code=400)
         return {
             "choices": [
@@ -601,9 +601,10 @@ def test_native_probe_can_fallback_to_prompt_when_native_is_unavailable(
     assert result.action.tool == "http_request"
     assert "tool_choice" in calls[0]
     assert "tool_choice" in calls[1]
-    assert "tool_choice" not in calls[2]
-    assert calls[2]["messages"][0]["role"] == "system"
-    instruction = calls[2]["messages"][0]["content"]
+    assert calls[2]["tool_choice"] == "auto"
+    assert "tool_choice" not in calls[3]
+    assert calls[3]["messages"][0]["role"] == "system"
+    instruction = calls[3]["messages"][0]["content"]
     assert "Return exactly one structured action" in instruction
     assert "Do not answer in free-form prose" in instruction
     assert "respond normally" not in instruction
@@ -692,7 +693,7 @@ def test_prompt_structured_output_parses_tool_call(monkeypatch: pytest.MonkeyPat
     assert "tools" not in captured
 
 
-def test_native_structured_output_enforces_required_tool_choice_when_configured_auto(
+def test_native_structured_output_sends_auto_tool_choice_when_configured_auto(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     captured: dict[str, Any] = {}
@@ -733,7 +734,7 @@ def test_native_structured_output_enforces_required_tool_choice_when_configured_
     )
 
     assert result.action is not None
-    assert captured["tool_choice"] == "required"
+    assert captured["tool_choice"] == "auto"
 
 
 def test_prompt_structured_output_rejects_freeform_prose_with_embedded_json(

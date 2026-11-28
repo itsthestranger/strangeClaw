@@ -24,7 +24,7 @@ from typing import Any
 
 import pytest
 
-from agent.llm import _PROBE_MAX_TOKENS, LLMClient
+from agent.llm import _PROBE_MAX_TOKENS, _PROBE_USER_MESSAGE, LLMClient
 from agent.llm_types import LLMRuntimeError
 from tests.fake_provider import (
     FakeProviderServer,
@@ -89,12 +89,12 @@ def test_probe_timeout_is_inconclusive_and_is_retried_on_the_next_request(
 
     assert response.action is not None
     assert response.action.tool == "shell"
-    assert client._native_tool_choice_resolved == "required"
+    assert client._native_tool_choice_resolved == "auto"
 
     assert len(fake_provider.requests) == 3
     retried_probe, real_request = fake_provider.requests[1], fake_provider.requests[2]
-    assert retried_probe.last_message_content("user") == "probe"
-    assert real_request.body["tool_choice"] == "required"
+    assert retried_probe.last_message_content("user") == _PROBE_USER_MESSAGE
+    assert real_request.body["tool_choice"] == "auto"
 
     messages = [record.getMessage() for record in caplog.records]
     assert any("probe inconclusive" in message for message in messages)
@@ -124,7 +124,7 @@ def test_probe_rate_limit_is_inconclusive_and_does_not_select_prompt_mode(
 
     assert response.action is not None
     assert response.action.tool == "shell"
-    assert client._native_tool_choice_resolved == "required"
+    assert client._native_tool_choice_resolved == "auto"
     assert "tools" in fake_provider.requests[2].body
 
     messages = [record.getMessage() for record in caplog.records]
@@ -203,7 +203,7 @@ def test_probe_asks_for_a_reasoning_sized_token_budget_and_logs_the_mode(
     assert fake_provider.requests[0].body["max_tokens"] == _PROBE_MAX_TOKENS
 
     info = [record.getMessage() for record in caplog.records if record.levelno == logging.INFO]
-    assert any("native tool-calling probe: mode=required" in message for message in info)
+    assert any("native tool-calling probe: mode=auto" in message for message in info)
 
 
 def test_probe_token_budget_never_exceeds_the_configured_max_tokens(

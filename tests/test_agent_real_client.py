@@ -54,7 +54,7 @@ def _plan_then_done(reply: str) -> list[Step]:
         # back as a call to the control tool itself, not to submit_tool_call.
         tool_names = {entry["function"]["name"] for entry in request.body["tools"]}
         assert "agent_done" in tool_names
-        assert request.body["tool_choice"] == "required"
+        assert request.body["tool_choice"] == "auto"
         return tool_call_response("agent_done", {"reply": reply})
 
     return [step, step]

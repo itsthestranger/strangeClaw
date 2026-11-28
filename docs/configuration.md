@@ -78,7 +78,7 @@ llm:
   timeout_seconds: 60
   max_retries: 2
   structured_output: native
-  native_tool_choice: required
+  native_tool_choice: auto
   native_fallback_to_prompt: true
   native_probe: true
   provider_settings: {}
@@ -91,11 +91,21 @@ llm:
   provider's own tool/function calling; `prompt` always injects the schema into
   the messages and parses the reply text. `prompt` is the portable fallback for
   endpoints with no tool-calling support.
-- `native_tool_choice`: how firmly native mode asks for a call —
-  `forced_function`, `required`, `auto`, or `none`.
+- `native_tool_choice`: how firmly native mode asks for a call. `auto` (the
+  default) lets the model decide, and think, before making its one tool call;
+  current frontier models need it, and some (Anthropic's Opus 5.5, Sonnet 5.5
+  and Fable) reject a forced call with a 400. `required` and `forced_function`
+  force a call, for small models that will not call a tool otherwise. `none` is
+  treated as `required`, since an execution step has no valid answer but a tool
+  call. A reply without a tool call is still rejected, never parsed as prose.
+  Every native request also asks for at most one call per turn
+  (`parallel_tool_calls: false`) where LiteLLM reports the provider supports
+  it; elsewhere a reply with several calls is rejected with the reason.
 - `native_probe`: when true, the first structured call probes the tool-choice
   modes once per session and caches the one the endpoint accepts, so an
-  unsupported mode costs one failed request rather than one per turn. The probe
+  unsupported mode costs one failed request rather than one per turn. A forced
+  mode that the endpoint rejects steps down (`forced_function`, then
+  `required`, then `auto`) before falling back to schema-in-prompt. The probe
   gets the configured `timeout_seconds` and a token budget wide enough for a
   reasoning model to reach its tool call, and only a rejection or a reply
   carrying no tool call counts as an answer: a timeout, a 5xx or a connection
