@@ -204,6 +204,12 @@ Pre-1.0 semantic versioning: minor versions may add features.
   one line. A tail showing neither pattern keeps the message it always had, and
   the subagent runner matches the reply as a prefix, so a capped child still
   reports `max_iterations`.
+- The native tool-calling probe sends the configured `llm.temperature`
+  instead of a hardcoded 0.0. A provider that accepts only one temperature,
+  such as Anthropic's `claude-haiku-5-5`, which rejects anything but 1,
+  answered the probe with a 400 that was read as "no native tool calling", so
+  the session fell back to schema-in-prompt although every real request was
+  valid. The probe now matches the session's real requests.
 
 ## [0.3.0] - 2026-09-07
 
