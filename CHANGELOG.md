@@ -142,6 +142,20 @@ Pre-1.0 semantic versioning: minor versions may add features.
 - `agent_read_skill_file` pages skill reference files instead of hard-truncating
   them: optional `offset` and `max_chars` select the window, and the observation
   reports `offset`, `chars_returned`, `total_chars` and `has_more`.
+- Native tool calling defaults to `native_tool_choice: auto` and sends the
+  configured mode as is. Every mode except `forced_function` used to be sent as
+  `required`, so even `auto` forced a tool call; on Anthropic's Haiku 5.5 that
+  made the model skip thinking and repeat the same call until the iteration
+  limit, and Anthropic's Opus 5.5, Sonnet 5.5 and Fable reject a forced call
+  outright. A reply without a tool call is still rejected, never parsed as prose.
+- The default `context.token_budget` is 16000, up from 4000, which the
+  execution prompt's fixed part alone used to nearly fill. A configured value
+  still wins.
+- The budget now covers only the prompt strangeClaw assembles; the tool
+  definitions travel with each provider call and are not counted against it.
+- After a follow-up task, `done.state.history` holds only that task's own
+  steps, since the earlier ones are folded into its summary, and every
+  summarization request carries the current goal.
 
 ### Fixed
 - Shell `env` keys are matched with `fullmatch`, so a key with a trailing
@@ -227,6 +241,31 @@ Pre-1.0 semantic versioning: minor versions may add features.
   state under `/root`; the setup guide now passes `HOME` through `env` instead.
   LiteLLM's "Provider List" and "Give Feedback / Get Help" banner is switched
   off so it no longer buries the provider error.
+- Native requests ask the provider for at most one tool call per turn
+  (`parallel_tool_calls: false`) where LiteLLM reports the provider supports
+  it; elsewhere a reply with several calls is still rejected with the count.
+  The tool-calling probe asks for its call by name, so a model in `auto` mode
+  is no longer mistaken for one without tool calling, and a forced mode the
+  endpoint rejects steps down to `auto` before schema-in-prompt, each step
+  logged as a warning.
+- Trimming an execution prompt to the token budget no longer drops the newest
+  history entry. The oldest raw entries go first, then the summary, and a
+  prompt still over budget is sent and left to the provider's overflow
+  handling. Before, a summary that did not fit took every history entry with
+  it, so the model never saw the result of its own last step and repeated it.
+  Any trimming logs a warning, and the prompt carries `elided_history_entries`
+  so the model knows earlier steps are missing.
+- The execution prompt no longer repeats every tool's full definition in its
+  user payload. The provider already receives them with each call, so they
+  were billed twice and used most of the budget before any history; with 16
+  tools the prompt without history drops from about 3,500 tokens to about 400.
+- A follow-up task in a CLI or Telegram session, including the first after
+  `--resume`, no longer treats the earlier tasks' raw steps as its own or keeps
+  their goals as its Goal. Before its first planning call it folds the carried
+  history into the summary, naming the current and the earlier goal, so its
+  prompts hold only its own steps. A provider failure during that fold stops
+  the task on the usual three-in-a-row rule, an overflow stops it at once, and
+  the carried state is handed back unchanged for the next task to retry.
 
 ## [0.3.0] - 2026-09-07
 
