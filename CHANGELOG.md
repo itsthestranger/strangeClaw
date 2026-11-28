@@ -266,6 +266,19 @@ Pre-1.0 semantic versioning: minor versions may add features.
   prompts hold only its own steps. A provider failure during that fold stops
   the task on the usual three-in-a-row rule, an overflow stops it at once, and
   the carried state is handed back unchanged for the next task to retry.
+- Skills the planner lists in `referenced_skills` now count toward
+  `skills.max_activated`, the limit `agent_activate_skill` already enforced, and
+  the planning prompt states it. Skills activated during the task keep their
+  places so a replan cannot drop them, the plan's own fill the rest in order,
+  and each one left out is refused with the same message as a refused
+  `agent_activate_skill`, so the model sees it and the journal records it. The
+  plan shown to the model and kept in the task state lists only active skills.
+  Before, a plan could activate any number of skills.
+- The Fire guest mounts `/proc` and `/dev/pts` at boot. Nothing in its boot
+  chain did, so `ps` and `pgrep` failed with "/proc must be mounted", the agent
+  logged `rss=n/a` on every iteration, and a `shell_start` session with
+  `tty: true` could not get a pseudo-terminal. Each mount is skipped when the
+  filesystem is already in place, and a failed mount stops the boot.
 
 ## [0.3.0] - 2026-09-07
 
