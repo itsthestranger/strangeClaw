@@ -17,6 +17,10 @@ from agent.llm_types import (
 
 LOGGER = logging.getLogger(__name__)
 
+# LiteLLM prints a "Provider List" / "Give Feedback / Get Help" banner on every
+# provider failure, which buries the one useful error line.
+litellm.suppress_debug_info = True
+
 # Appended to every rejection reason so the model is told the rule it broke, not
 # just the symptom. The one-decision-per-turn invariant itself never relaxes.
 ONE_DECISION_RULE = "Emit exactly one structured decision per turn."

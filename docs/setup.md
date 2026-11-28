@@ -157,16 +157,21 @@ See [Fire Mode](./fire-mode.md) for architecture details and troubleshooting.
    LLM credentials stay in `config.yaml`; external API/search credentials live
    in `~/.strangeclaw/secrets.yaml`.
 
-8. Run a verification check:
+8. Run a verification check. The commands below pass `HOME` through `env`
+   rather than `--preserve-env=HOME`, because some sudo configurations reset
+   `HOME` to `/root` even when it is preserved, and strangeClaw then falls back
+   to the repository's example config and keeps its state under `/root`.
+   `"$HOME"` is expanded by your own shell before sudo runs, and works in bash,
+   zsh and fish.
 
    ```bash
-   sudo --preserve-env=HOME,ANTHROPIC_API_KEY .venv/bin/python scripts/verify_fire.py --check network
+   sudo --preserve-env=ANTHROPIC_API_KEY env HOME="$HOME" .venv/bin/python scripts/verify_fire.py --check network
    ```
 
    Full boot and agent lifecycle check:
 
    ```bash
-   sudo --preserve-env=HOME,ANTHROPIC_API_KEY .venv/bin/python scripts/verify_fire.py --check lifecycle
+   sudo --preserve-env=ANTHROPIC_API_KEY env HOME="$HOME" .venv/bin/python scripts/verify_fire.py --check lifecycle
    ```
 
    Preserve whichever environment variables your config references.
@@ -174,13 +179,13 @@ See [Fire Mode](./fire-mode.md) for architecture details and troubleshooting.
 9. Run strangeClaw in Fire mode:
 
    ```bash
-   sudo --preserve-env=HOME,ANTHROPIC_API_KEY .venv/bin/python -m main
+   sudo --preserve-env=ANTHROPIC_API_KEY env HOME="$HOME" .venv/bin/python -m main
    ```
 
    For local models only `HOME` may be needed:
 
    ```bash
-   sudo --preserve-env=HOME .venv/bin/python -m main
+   sudo env HOME="$HOME" .venv/bin/python -m main
    ```
 
 Fire mode needs elevated privileges for TAP device and iptables management.

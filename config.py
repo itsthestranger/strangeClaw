@@ -91,6 +91,14 @@ def _resolve_config_path(config_path: Path | None) -> Path:
     if default_user_config.exists():
         return default_user_config
     if DEFAULT_FALLBACK_CONFIG.exists():
+        LOGGER.warning(
+            "No user config at %s (HOME=%s); falling back to the example config %s. "
+            "Under sudo, HOME may be reset to the target user's home; "
+            'launch with `sudo env HOME="$HOME" ...` to keep your own config.',
+            default_user_config,
+            os.environ.get("HOME", ""),
+            DEFAULT_FALLBACK_CONFIG,
+        )
         return DEFAULT_FALLBACK_CONFIG
     raise ConfigError(
         "No configuration found. Expected either "
