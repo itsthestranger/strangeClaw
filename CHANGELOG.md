@@ -210,6 +210,23 @@ Pre-1.0 semantic versioning: minor versions may add features.
   answered the probe with a 400 that was read as "no native tool calling", so
   the session fell back to schema-in-prompt although every real request was
   valid. The probe now matches the session's real requests.
+- A provider failure during planning was retried until the iteration limit:
+  the consecutive-failure stop covered only the execution loop, so a run whose
+  configured model did not exist printed the same `agent_decision_error` for
+  every planning attempt until the operator interrupted it, and a replan that
+  kept failing mid-task ended as an "Internal error". Planning now follows the
+  same rule as execution: three consecutive provider failures end the task with
+  a failed `done` naming the provider's own message, the third failure still
+  journalled. A returned plan resets the count, and a context overflow keeps
+  its own compaction-and-retry path.
+- When `~/.strangeclaw/config.yaml` is missing, the fallback to the
+  repository's example config is now announced with a warning naming the path
+  searched, the `HOME` in effect and the example file used. Some sudo
+  configurations reset `HOME` to `/root` even with `--preserve-env=HOME`, which
+  made a Fire session run silently on the example's model and settings with its
+  state under `/root`; the setup guide now passes `HOME` through `env` instead.
+  LiteLLM's "Provider List" and "Give Feedback / Get Help" banner is switched
+  off so it no longer buries the provider error.
 
 ## [0.3.0] - 2026-09-07
 
