@@ -628,11 +628,12 @@ OVERFLOW_COMPACTION_STATUS = (
 # what the next decision reasons from; everything older folds into the summary.
 _OVERFLOW_RAW_TAIL_EVENTS = 2
 
-# Consecutive provider failures the execution loop absorbs as observations
-# before it stops the task. Two retries are enough to ride out a blip; past that
-# the failure is a standing one (an outage, a daily quota), and further attempts
-# only spend the iteration budget on requests that cannot succeed. Deliberately
-# a constant and not a config key: it is a loop-safety floor, not a tuning knob.
+# Consecutive provider failures the planning phase and the execution loop absorb
+# as observations before they stop the task. Two retries are enough to ride out
+# a blip; past that the failure is a standing one (an outage, a daily quota), and
+# further attempts only spend the iteration budget on requests that cannot
+# succeed. Deliberately a constant and not a config key: it is a loop-safety
+# floor, not a tuning knob.
 _MAX_CONSECUTIVE_LLM_RUNTIME_ERRORS = 3
 
 
@@ -774,8 +775,8 @@ class Agent:
         # One forced compaction per task. A subagent is a separate Agent instance,
         # so a child gets its own budget rather than inheriting a spent one.
         self._overflow_recovery_attempted = False
-        # Provider failures since the last turn that produced an answer. Reset
-        # per task, so the persistent loop starts each task with a clean count.
+        # Provider failures since the last plan or decision the provider returned.
+        # Reset per task, so the persistent loop starts each task with a clean count.
         self._consecutive_llm_runtime_errors = 0
         # Important: do not call broker-backed _load_integrations() here.
         # In Fire mode, BrokerClient._call_fire() reads from the same transport
@@ -893,6 +894,17 @@ class Agent:
             # Caught ahead of the AgentError clause below: an overflow is not a
             # malformed decision, so it must not be reported as one.
             self._emit_context_overflow_done(
+                goal=goal,
+                plan=plan,
+                history=history,
+                error=exc,
+            )
+            return
+        except LLMRuntimeExhaustedError as exc:
+            # Also ahead of the AgentError clause: planning stopped on the same
+            # consecutive-failure rule as an execution turn, so it ends the task
+            # the same way rather than as a malformed decision.
+            self._emit_llm_runtime_exhausted_done(
                 goal=goal,
                 plan=plan,
                 history=history,
@@ -1062,11 +1074,10 @@ class Agent:
         history: list[dict[str, Any]] | None = None,
     ) -> Any:
         feedback: str | None = None
-        llm_runtime_error_count = 0
         while True:
             try:
                 plan = self._generate_plan(goal=goal, feedback=feedback)
-                llm_runtime_error_count = 0
+                self._consecutive_llm_runtime_errors = 0
             except LLMContextOverflowError as exc:
                 # Ordered before the LLMRuntimeError clause it subclasses. Planning
                 # has no failed turn to discard, but the history it replans over is
@@ -1076,12 +1087,15 @@ class Agent:
                 self._begin_overflow_recovery(exc, history=history or [])
                 continue
             except LLMRuntimeError as exc:
+                # The execution loop's rule, on the same count: emitted first, so
+                # the journal shows every failure including the one that ends the
+                # task, and only then the terminal error.
                 observation = self._emit_llm_runtime_error(exc)
                 if history is not None:
                     history.append(observation)
-                llm_runtime_error_count += 1
-                if llm_runtime_error_count >= self._max_iterations:
-                    raise AgentError("LLM runtime failed repeatedly during planning.") from exc
+                self._consecutive_llm_runtime_errors += 1
+                if self._consecutive_llm_runtime_errors >= _MAX_CONSECUTIVE_LLM_RUNTIME_ERRORS:
+                    raise LLMRuntimeExhaustedError(_llm_runtime_exhausted_reply(exc)) from exc
                 continue
             self._send({"type": "message", "role": "plan", "content": plan})
 
