@@ -108,6 +108,18 @@ This document is also the resume contract: it round-trips through
 Steps and Blocked sections are what tells a resumed run, or a human reading a
 handoff, what to do next and what is still unresolved.
 
+A follow-up task (the next task typed into the same CLI or Telegram session,
+including the first one after `--resume`) does not see the earlier tasks' raw
+steps as its own. Before its first planning call it folds the history it
+carried in into the summary, telling the summarizer both the current goal and
+the earlier one, so the summary's Goal section names the task at hand and the
+earlier work moves under Progress. Its prompts then hold only its own steps,
+and its `done.state.history` hands on only those, since the earlier ones are
+already in the summary. A provider failure during that fold follows the usual
+three-failures-in-a-row rule, and a context overflow stops the task at once;
+either way the carried history and summary are handed back unchanged so the
+next task can retry.
+
 `approval_mode: review` pauses the loop exactly once, between planning and step
 1 of the first execution turn, so the user can accept the plan or send it back
 to be replanned. That is all it does: it gates no tool call, no file write, and

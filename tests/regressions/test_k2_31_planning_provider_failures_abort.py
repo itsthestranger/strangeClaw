@@ -294,6 +294,7 @@ def test_a_recovered_planning_overflow_is_not_counted_as_a_provider_failure(
     """
     fake_provider.script(
         [
+            tool_call_response("agent_replan", {"feedback": "try another approach"}),
             model_not_found(),
             model_not_found(),
             overflow_error(),
@@ -304,9 +305,11 @@ def test_a_recovered_planning_overflow_is_not_counted_as_a_provider_failure(
     )
     agent, host_transport = _make(make_agent, fake_provider, tmp_skills_dir, fake_broker)
 
-    # Prior history but no plan: planning runs, and a forced compaction has
-    # something to fold.
+    # A resumed plan with prior history, then a replan: the task's own history
+    # gives a forced compaction something to fold. (A follow-up's carried
+    # history is folded before its first planning call, so it cannot.)
     state = {
+        "plan": _plan(),
         "history": [_shell_event(f"printf {word}") for word in ("one", "two", "three")],
         "summary": "",
     }
@@ -316,8 +319,8 @@ def test_a_recovered_planning_overflow_is_not_counted_as_a_provider_failure(
     assert events[-1]["reply"] == FINAL_REPLY
     assert len(_runtime_error_actions(events)) == 2
     assert _status_messages(events) == [OVERFLOW_COMPACTION_STATUS]
-    assert _is_summary_request(fake_provider.requests[3])
-    assert len(fake_provider.requests) == 6
+    assert _is_summary_request(fake_provider.requests[4])
+    assert len(fake_provider.requests) == 7
 
 
 def test_an_unrecoverable_planning_overflow_keeps_its_own_reply(

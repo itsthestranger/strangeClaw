@@ -65,6 +65,8 @@ PLANNING_SYSTEM_PROMPT = (
 EXECUTION_SYSTEM_PROMPT = (
     "You are in an agentic loop: Inspect -> Choose -> Act -> Observe -> Repeat. "
     "On each turn, inspect goal/plan/history and choose exactly one structured decision. "
+    "goal is the only task to work on now: recent_history holds this task's steps only, "
+    "and history_summary covers earlier tasks in this session and older steps of this one. "
     "Use a normal tool/args tool call to execute tools. "
     "Use activated_skills in the user payload for workflow guidance and references. "
     "For control decisions, use tool='agent_done', 'agent_clarify', or 'agent_replan'. "
@@ -111,11 +113,24 @@ _SUMMARY_SCHEMA_HEADINGS: tuple[str, ...] = (
 
 _SUMMARY_SCHEMA_BLOCK = "\n".join(_SUMMARY_SCHEMA_HEADINGS)
 
+# One session runs many tasks, and the summary carries the earlier ones into the
+# next. Without this rule the Goal section kept every earlier task's goal as if
+# it were still the goal. `earlier_goal` is present only when a follow-up task
+# folds the history it carried in (see `Agent._fold_carried_history`).
+_SUMMARY_GOAL_RULE = (
+    "The input's current_goal is the task being worked on now, and Goal states "
+    "it alone. A different goal in previous_summary belongs to an earlier task "
+    "in this session: record it and its outcome under Progress instead. When the "
+    "input has earlier_goal, new_events are steps of earlier tasks, the last of "
+    "which was earlier_goal, not progress on current_goal. "
+)
+
 SUMMARY_SYSTEM_PROMPT = (
     "Summarize agent execution history into a structured Markdown checkpoint "
     "document. Produce exactly these sections, in this order, using these "
     "headings verbatim:\n\n"
     f"{_SUMMARY_SCHEMA_BLOCK}\n\n"
+    f"{_SUMMARY_GOAL_RULE}"
     "Use bullet lists under each section. Preserve exact file paths, "
     "identifiers, commands, URLs, and error messages verbatim -- do not "
     "paraphrase them. Record tool outcomes (exit codes, denials, failures) "
@@ -130,6 +145,7 @@ SUMMARY_UPDATE_SYSTEM_PROMPT = (
     "history given a previous summary and new events. Produce exactly these "
     "sections, in this order, using these headings verbatim:\n\n"
     f"{_SUMMARY_SCHEMA_BLOCK}\n\n"
+    f"{_SUMMARY_GOAL_RULE}"
     "Use bullet lists under each section. PRESERVE every fact from the "
     "previous summary unless the new events contradict it. ADD what the new "
     "events introduce. UPDATE by moving items from In Progress to Done or "
@@ -778,6 +794,10 @@ class Agent:
         self._llm = llm_runtime or _build_default_llm_runtime(self._require_llm_config())
         self._history_summary: str | None = None
         self._history_summarized_count = 0
+        # Where this task's own entries start in its history list. Non-zero only
+        # after a follow-up folded the history it carried in; the done state then
+        # hands on this task's entries only, as a single task's state always did.
+        self._task_history_start = 0
         # One forced compaction per task. A subagent is a separate Agent instance,
         # so a child gets its own budget rather than inheriting a spent one.
         self._overflow_recovery_attempted = False
@@ -871,6 +891,7 @@ class Agent:
         self._integrations = self._load_integrations()
         self._history_summary = None
         self._history_summarized_count = 0
+        self._task_history_start = 0
         self._overflow_recovery_attempted = False
         self._consecutive_llm_runtime_errors = 0
         if self._skills.diagnostics():
@@ -881,9 +902,13 @@ class Agent:
                 {"type": "message", "role": "status", "content": self._skills.summary_line()}
             )
 
-        history, plan = self._resume_context(task_event)
+        history, plan, earlier_goal = self._resume_context(task_event)
         try:
             if plan is None:
+                # A carried state without its plan is a follow-up: a new task
+                # (`state_for_follow_up` drops the plan to force re-planning), so
+                # the history it carries belongs to earlier tasks.
+                self._fold_carried_history(goal=goal, earlier_goal=earlier_goal, history=history)
                 plan = self._planning_phase(
                     goal=goal,
                     approval_mode=approval_mode,
@@ -1029,10 +1054,16 @@ class Agent:
     def _resume_context(
         self,
         task_event: dict[str, Any],
-    ) -> tuple[list[dict[str, Any]], Any | None]:
+    ) -> tuple[list[dict[str, Any]], Any | None, str]:
+        """Restore carried history, summary and plan, and the carried state's goal.
+
+        The summary is taken to cover all but the last ``summary_threshold``
+        entries, which is where the task that produced the state left its raw
+        tail. The goal is returned so a follow-up can name it as earlier work.
+        """
         state = task_event.get("state")
         if not isinstance(state, dict):
-            return [], None
+            return [], None, ""
 
         history: list[dict[str, Any]] = []
         raw_history = state.get("history")
@@ -1050,7 +1081,56 @@ class Agent:
         if len(history) > self._summary_threshold:
             self._history_summarized_count = len(history) - self._summary_threshold
 
-        return history, state.get("plan")
+        raw_goal = state.get("goal")
+        earlier_goal = raw_goal.strip() if isinstance(raw_goal, str) else ""
+        return history, state.get("plan"), earlier_goal
+
+    def _fold_carried_history(
+        self,
+        *,
+        goal: str,
+        earlier_goal: str,
+        history: list[dict[str, Any]],
+    ) -> None:
+        """Fold a follow-up's carried raw history into the summary before it starts.
+
+        Without this, earlier tasks' entries reach ``recent_history`` as if they
+        were this task's own. Only what the carried summary does not already cover
+        is folded; afterwards every carried entry counts as summarized, so the
+        task's prompts show its own entries only.
+
+        A provider failure follows the rule the planning phase and the execution
+        loop use: each one is journalled and the third in a row ends the task. An
+        overflow ends it at once, since retrying cannot make the chunk smaller.
+        Failures are not added to ``history`` and the summary is only replaced on
+        success, so a failed task's done state hands the carried history and
+        summary back as they came, and the next task retries the fold instead of
+        losing those entries or sending them raw.
+        """
+        carried = len(history)
+        chunk = history[self._history_summarized_count :]
+        while chunk:
+            try:
+                self._summarize_history(
+                    chunk,
+                    goal=goal,
+                    earlier_goal=earlier_goal or "(not recorded)",
+                )
+            except LLMContextOverflowError as exc:
+                raise ContextOverflowError(CONTEXT_OVERFLOW_REPLY) from exc
+            except LLMRuntimeError as exc:
+                self._emit_llm_runtime_error(exc)
+                self._consecutive_llm_runtime_errors += 1
+                if self._consecutive_llm_runtime_errors >= _MAX_CONSECUTIVE_LLM_RUNTIME_ERRORS:
+                    raise LLMRuntimeExhaustedError(_llm_runtime_exhausted_reply(exc)) from exc
+                continue
+            self._consecutive_llm_runtime_errors = 0
+            LOGGER.info(
+                "follow-up task: folded %d carried history entries into the summary", len(chunk)
+            )
+            break
+        self._history_summarized_count = carried
+        self._task_history_start = carried
 
     def _wait_for_task_event(self) -> dict[str, Any] | None:
         while True:
@@ -1090,7 +1170,7 @@ class Agent:
                 # what overflowed, so the same compact-once rule applies; a second
                 # overflow (or nothing left to compact) raises ContextOverflowError,
                 # which is not an LLMRuntimeError and so leaves this loop.
-                self._begin_overflow_recovery(exc, history=history or [])
+                self._begin_overflow_recovery(exc, history=history or [], goal=goal)
                 continue
             except LLMRuntimeError as exc:
                 # The execution loop's rule, on the same count: emitted first, so
@@ -1292,7 +1372,7 @@ class Agent:
                 # just overflowed -- the livelock this recovery removes.
                 if retried:
                     raise ContextOverflowError(CONTEXT_OVERFLOW_REPLY) from exc
-                self._begin_overflow_recovery(exc, history=history)
+                self._begin_overflow_recovery(exc, history=history, goal=goal)
                 retried = True
             except LLMRuntimeError as exc:
                 # Emitted first, so the journal shows every failure including the
@@ -1317,6 +1397,7 @@ class Agent:
         error: LLMContextOverflowError,
         *,
         history: list[dict[str, Any]],
+        goal: str,
     ) -> None:
         """Force one compaction so the overflowing call can be retried once.
 
@@ -1331,7 +1412,7 @@ class Agent:
         self._overflow_recovery_attempted = True
         LOGGER.warning("context overflow; compacting history to retry once: %s", error)
         try:
-            compacted = self._compact_history_for_overflow(history)
+            compacted = self._compact_history_for_overflow(history, goal=goal)
         except LLMRuntimeError as exc:
             # Includes an overflow on the summarization call itself: the chunk to
             # fold is already too large, so there is no smaller prompt to try.
@@ -1340,7 +1421,7 @@ class Agent:
             raise ContextOverflowError(CONTEXT_OVERFLOW_REPLY) from error
         self._send({"type": "message", "role": "status", "content": OVERFLOW_COMPACTION_STATUS})
 
-    def _compact_history_for_overflow(self, history: list[dict[str, Any]]) -> bool:
+    def _compact_history_for_overflow(self, history: list[dict[str, Any]], *, goal: str) -> bool:
         """Fold all but a short raw tail of ``history`` into the summary.
 
         Returns whether anything was folded. ``False`` means the history is empty
@@ -1350,7 +1431,7 @@ class Agent:
         cutoff = len(history) - min(_OVERFLOW_RAW_TAIL_EVENTS, len(history))
         if cutoff <= self._history_summarized_count:
             return False
-        self._summarize_history(history[self._history_summarized_count : cutoff])
+        self._summarize_history(history[self._history_summarized_count : cutoff], goal=goal)
         self._history_summarized_count = cutoff
         return True
 
@@ -2253,7 +2334,10 @@ class Agent:
             "state": {
                 "goal": goal,
                 "plan": plan,
-                "history": history,
+                # This task's own entries: a follow-up's carried ones are already
+                # in the summary (see `_fold_carried_history`), and handing them
+                # on again would have the next task fold them a second time.
+                "history": history[self._task_history_start :],
                 "summary": self._history_summary or "",
             },
             "files": files,
@@ -2361,7 +2445,7 @@ class Agent:
         it is sent anyway, and a provider that rejects it raises
         ``LLMContextOverflowError``, which the overflow recovery handles.
         """
-        recent_history = self._recent_history(history)
+        recent_history = self._recent_history(history, goal=goal)
         summary = self._history_summary or ""
         # Entries the summary stands for: everything before the raw tail.
         summarized_entries = len(history) - len(recent_history)
@@ -2434,7 +2518,7 @@ class Agent:
             )
         return messages
 
-    def _recent_history(self, history: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _recent_history(self, history: list[dict[str, Any]], *, goal: str) -> list[dict[str, Any]]:
         """Return the raw tail of history, folding anything older into the summary.
 
         Two cutoffs compete for where the tail starts: the rolling
@@ -2449,17 +2533,34 @@ class Agent:
         """
         threshold_cutoff = max(0, len(history) - self._summary_threshold)
         if threshold_cutoff > self._history_summarized_count:
-            self._summarize_history(history[self._history_summarized_count : threshold_cutoff])
+            self._summarize_history(
+                history[self._history_summarized_count : threshold_cutoff], goal=goal
+            )
             self._history_summarized_count = threshold_cutoff
         return history[max(threshold_cutoff, self._history_summarized_count) :]
 
-    def _summarize_history(self, chunk: list[dict[str, Any]]) -> None:
+    def _summarize_history(
+        self,
+        chunk: list[dict[str, Any]],
+        *,
+        goal: str,
+        earlier_goal: str | None = None,
+    ) -> None:
+        """Fold ``chunk`` into the summary.
+
+        ``goal`` is the current task's, so the summary's Goal section names it
+        and not an earlier task's. ``earlier_goal`` marks ``chunk`` as earlier
+        tasks' steps; only a follow-up's fold of its carried history sets it.
+        """
         llm = self._require_llm()
         system_prompt = SUMMARY_SYSTEM_PROMPT
         summary_input: dict[str, Any] = {}
         if self._history_summary:
             system_prompt = SUMMARY_UPDATE_SYSTEM_PROMPT
             summary_input["previous_summary"] = self._history_summary
+        summary_input["current_goal"] = goal
+        if earlier_goal is not None:
+            summary_input["earlier_goal"] = earlier_goal
         summary_input["new_events"] = chunk
         response = llm.complete(
             [
