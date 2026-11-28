@@ -538,7 +538,12 @@ def test_build_execution_prompt_drops_oldest_history_when_over_budget() -> None:
         summary_len = len(payload["history_summary"])
         return 100 + (recent_count * 100) + summary_len
 
-    scripted_llm = ScriptedLLM(responses=[], count_tokens_func=count_tokens)
+    scripted_llm = ScriptedLLM(
+        responses=[
+            LLMResponse(text="", action=ToolCall(tool="agent_done", args={"reply": "ok"})),
+        ],
+        count_tokens_func=count_tokens,
+    )
     host_transport, agent_transport = InProcessTransport.pair()
     del host_transport
     agent = Agent(
@@ -574,8 +579,12 @@ def test_build_execution_prompt_drops_oldest_history_when_over_budget() -> None:
         "web_fetch",
         "web_search",
     ]
-    assert isinstance(payload["tool_schemas"], list)
-    tool_names = [entry.get("name") for entry in payload["tool_schemas"] if isinstance(entry, dict)]
+    # The payload names the tools; the definitions go to the provider with the call.
+    assert "tool_schemas" not in payload
+    agent._execution_decision(goal="g", plan={"steps": []}, history=history, activated_skills={})
+    action_schema = scripted_llm.calls[-1]["action_schema"]
+    assert isinstance(action_schema, list)
+    tool_names = [entry.get("name") for entry in action_schema if isinstance(entry, dict)]
     safe_name_pattern = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
     assert "agent_done" in tool_names
     assert "agent_clarify" in tool_names
@@ -2877,20 +2886,19 @@ def test_planning_prompt_carries_the_skill_load_summary(tmp_path: Path) -> None:
 
 
 def test_execution_action_surface_offers_the_skill_control_tools() -> None:
+    scripted_llm = ScriptedLLM(
+        responses=[LLMResponse(text="", action=ToolCall(tool="agent_done", args={"reply": "ok"}))]
+    )
     host_transport, agent_transport = InProcessTransport.pair()
     agent = Agent(
         transport=agent_transport,
         skills_dir=str(_skills_root()),
-        llm_runtime=ScriptedLLM(responses=[]),
+        llm_runtime=scripted_llm,
     )
     del host_transport
 
-    payload = json.loads(
-        agent.build_execution_prompt(goal="g", plan={"steps": []}, history=[], activated_skills={})[
-            1
-        ]["content"]
-    )
-    names = {entry["name"] for entry in payload["tool_schemas"]}
+    agent._execution_decision(goal="g", plan={"steps": []}, history=[], activated_skills={})
+    names = {entry["name"] for entry in scripted_llm.calls[-1]["action_schema"]}
 
     assert {"agent_list_skills", "agent_activate_skill"} <= names
 

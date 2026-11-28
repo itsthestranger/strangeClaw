@@ -39,9 +39,11 @@ LOGGER = logging.getLogger(__name__)
 # The guest falls back to UTC rather than failing when the host sent no zone
 # name, or one this rootfs's tz database cannot load.
 DEFAULT_TIMEZONE = "UTC"
-# Used when no `context.token_budget` is configured. The execution prompt's
-# fixed part (system prompt, plan, tool definitions) is already ~3,500 tokens
-# with no history, so the budget has to leave room for history on top of it.
+# Used when no `context.token_budget` is configured. The budget bounds the
+# execution prompt's messages, so it has to leave room for history on top of
+# the fixed part (system prompt, goal, plan, activated skills). The tool
+# definitions travel with each provider call outside these messages and are not
+# counted against it.
 DEFAULT_TOKEN_BUDGET = 16000
 # Locale-independent: `%A` would follow LC_TIME, and the prompt must read the
 # same on every host.
@@ -2377,8 +2379,11 @@ class Agent:
                 "goal": goal,
                 "now": now,
                 "plan": plan,
+                # Names only. The full definitions go with every provider call,
+                # as native `tools` or as the prompt-mode system message (see
+                # `_execution_decision`); a copy here was billed twice and spent
+                # token_budget that history needs.
                 "enabled_tools": self._tools.list_enabled(),
-                "tool_schemas": self._execution_action_surface,
                 "activated_skills": activated_skills,
                 "history_summary": summary,
                 # Present only after trimming: how many earlier history entries

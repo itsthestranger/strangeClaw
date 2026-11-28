@@ -132,9 +132,11 @@ context:
   Anything older is folded into the rolling summary, which is a sectioned
   checkpoint (goal, constraints, progress, decisions, next steps, critical
   context) updated in place rather than rewritten.
-- `token_budget`: the ceiling on an assembled prompt. The fixed part of an
-  execution prompt (instructions, plan, tool list) is already a few thousand
-  tokens, so leave room for history on top of it. When a prompt exceeds the
+- `token_budget`: the ceiling on the prompt strangeClaw assembles: instructions,
+  goal, plan, activated skills and history. The tool definitions travel with
+  each provider call outside that prompt (as native tools, or one injected
+  message in prompt mode) and are not counted against it, so the provider's
+  input is larger by a few thousand tokens for the default tool set. When a prompt exceeds the
   budget, the oldest raw events are dropped one at a time, then the summary,
   but the newest event, the observation the next decision depends on, is
   always kept; if the prompt is still over budget it is sent anyway. Any
