@@ -1,5 +1,6 @@
 #!/bin/sh
 # Fire guest bootstrap:
+# - mounts /proc and /dev/pts
 # - validates vsock device
 # - fetches MMDS V2 token + metadata
 # - applies guest network config
@@ -51,6 +52,41 @@ retry_until() {
     sleep "${interval_seconds}"
   done
 }
+
+# True when $1 sits on a filesystem `stat -f` names $2 (proc, devpts, ...).
+fs_type_is() {
+  [ "$(stat -f -c %T "$1" 2>/dev/null || true)" = "$2" ]
+}
+
+# The guest kernel mounts devtmpfs at /dev itself (CONFIG_DEVTMPFS_MOUNT=y), but
+# nothing else in the boot chain (/sbin/init -> tini -> this script) mounts
+# /proc or /dev/pts. Without /proc, ps/pgrep and the agent's /proc/self/status
+# reads fail; without devpts, os.openpty() for a tty shell session fails. Each
+# mount is skipped when that filesystem is already in place, so a second run is
+# harmless. Both are built into the pinned kernel, so a failure means a broken
+# kernel or image and stops the boot like the vsock check below.
+mount_kernel_filesystems() {
+  if ! fs_type_is /proc proc; then
+    log "Mounting proc at /proc"
+    mkdir -p /proc
+    mount -t proc -o nosuid,nodev,noexec proc /proc || \
+      fatal "Could not mount proc at /proc"
+  fi
+
+  if ! fs_type_is /dev/pts devpts; then
+    log "Mounting devpts at /dev/pts"
+    mkdir -p /dev/pts
+    mount -t devpts -o nosuid,noexec,newinstance,ptmxmode=0666,mode=0620,gid=5 devpts /dev/pts || \
+      fatal "Could not mount devpts at /dev/pts"
+  fi
+  # devtmpfs provides a /dev/ptmx node that opens the devpts instance at
+  # /dev/pts; without one, point /dev/ptmx at that instance's own ptmx.
+  if [ ! -e /dev/ptmx ]; then
+    ln -sf pts/ptmx /dev/ptmx
+  fi
+}
+
+mount_kernel_filesystems
 
 if [ ! -e /dev/vsock ]; then
   fatal "/dev/vsock not found — guest kernel must have CONFIG_VIRTIO_VSOCKETS=y (built-in)"
