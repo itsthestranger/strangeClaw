@@ -283,7 +283,7 @@ class LLMClient:
             "messages": probe_messages,
             "api_key": self.api_key,
             "max_tokens": min(_PROBE_MAX_TOKENS, self.max_tokens),
-            "temperature": 0.0,
+            "temperature": self.temperature,
             "timeout": self.timeout_seconds,
             "num_retries": 0,
             **self.provider_settings,
