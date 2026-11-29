@@ -286,6 +286,17 @@ Pre-1.0 semantic versioning: minor versions may add features.
   FileNotFoundError. The tmpfs is capped at 25% of guest RAM, anything already
   at a link path or an existing `/dev/shm` mount is left alone, and a failure
   stops the boot.
+- The Fire guest image installs pytest into the agent venv instead of apt's
+  `python3-pytest`. The apt package ships only `pytest-3`, for the system
+  Python 3.10, while the model's `PATH` puts the agent venv (Python 3.11)
+  first, so `code-project`'s `run_tests.sh` found neither `pytest` nor
+  `python3 -m pytest` and exited 2 with "no test runner detected".
+- The host prints the native tool-calling probe's resolved mode
+  (`native tool-calling probe: mode=auto`) when the probe finishes. The host
+  never configured logging, so that INFO line was invisible and only fallback
+  warnings showed. The probe now logs on its own `agent.llm.probe` logger,
+  which the host and `scripts/test-llm-client.py` show on stderr at INFO;
+  every other INFO record stays hidden.
 
 ## [0.3.0] - 2026-09-07
 
