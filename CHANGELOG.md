@@ -2,7 +2,7 @@
 
 Pre-1.0 semantic versioning: minor versions may add features.
 
-## [Unreleased]
+## [0.4.0] - 2026-11-29
 
 ### Added
 - `agent/files.py`, the path policy every file-naming tool goes through:
