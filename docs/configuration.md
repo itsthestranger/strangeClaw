@@ -110,7 +110,11 @@ llm:
   reasoning model to reach its tool call, and only a rejection or a reply
   carrying no tool call counts as an answer: a timeout, a 5xx or a connection
   failure is reported as a request error and probed again next turn rather than
-  being read as "this endpoint has no tool calling".
+  being read as "this endpoint has no tool calling". The host prints the
+  resolved mode to the terminal when the probe finishes
+  (`native tool-calling probe: mode=auto`), and a fallback to schema-in-prompt
+  as a warning with its reason, so the operator can see which mode a session
+  runs in.
 - `native_fallback_to_prompt`: what happens when no native mode works. True
   falls back to schema-in-prompt; false surfaces the provider's error instead of
   silently changing how the model is asked. The resolved mode is logged at INFO

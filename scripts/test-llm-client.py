@@ -75,9 +75,10 @@ def parse_args() -> argparse.Namespace:
 def main() -> int:
     if str(REPO_ROOT) not in sys.path:
         sys.path.insert(0, str(REPO_ROOT))
-    from agent.llm import LLMClient
+    from agent.llm import LLMClient, configure_probe_logging
     from config import ConfigError, load_config
 
+    configure_probe_logging()
     args = parse_args()
     try:
         config = _load_config_with_api_key_override(

@@ -10,6 +10,7 @@ from typing import Any
 
 from adapters.cli import CLIAdapter
 from adapters.telegram import TelegramAdapter, TelegramLimits
+from agent.llm import configure_probe_logging
 from config import load_config
 from coordinator import Coordinator
 from sandbox.fire import FireSandbox, load_firecracker_config
@@ -202,6 +203,7 @@ def _stop_adapter(adapter: Any) -> None:
 
 def main(argv: list[str] | None = None) -> None:
     """Run the strangeclaw application."""
+    configure_probe_logging()
     args = _parse_args(argv)
     config = load_config()
     if config["mode"] == "fire" and args.resume:

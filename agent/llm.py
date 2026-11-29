@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import sys
 from typing import Any
 
 import litellm
@@ -16,6 +17,42 @@ from agent.llm_types import (
 )
 
 LOGGER = logging.getLogger(__name__)
+# The probe's outcome has its own logger so the host can show it at INFO without
+# opting every other agent.llm record into the terminal.
+PROBE_LOGGER_NAME = f"{__name__}.probe"
+PROBE_LOGGER = logging.getLogger(PROBE_LOGGER_NAME)
+
+
+class _ProbeStderrHandler(logging.Handler):
+    """Writes to whatever ``sys.stderr`` is at emit time, so a swapped stream is honoured."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            stream = sys.stderr
+            stream.write(self.format(record) + "\n")
+            stream.flush()
+        except Exception:
+            self.handleError(record)
+
+
+def configure_probe_logging() -> None:
+    """Show the native tool-calling probe's outcome on the host terminal.
+
+    The host never configures logging, so Python's last-resort handler prints
+    WARNING and above only and the INFO line naming the resolved mode was
+    invisible. Only the probe's own logger is opted in to INFO: every other
+    INFO record (LiteLLM, httpx, the coordinator) stays hidden. Having its own
+    handler also stops the last-resort handler from printing a probe warning a
+    second time. Safe to call more than once.
+    """
+    logger = logging.getLogger(PROBE_LOGGER_NAME)
+    if any(isinstance(handler, _ProbeStderrHandler) for handler in logger.handlers):
+        return
+    handler = _ProbeStderrHandler()
+    handler.setFormatter(logging.Formatter("%(message)s"))
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+
 
 # LiteLLM prints a "Provider List" / "Give Feedback / Get Help" banner on every
 # provider failure, which buries the one useful error line.
@@ -245,7 +282,7 @@ class LLMClient:
                     # made no call; asking less firmly will not produce one. Only
                     # a rejection of forcing itself says `auto` may work.
                     break
-                LOGGER.warning(
+                PROBE_LOGGER.warning(
                     "native tool-calling probe: mode=%s ruled out, trying mode=%s: %s",
                     previous_mode,
                     mode,
@@ -258,7 +295,7 @@ class LLMClient:
                 # The endpoint never told us whether it supports tool calling,
                 # so nothing is cached: the probe runs again on the next
                 # request, and this one fails the way any provider failure does.
-                LOGGER.warning(
+                PROBE_LOGGER.warning(
                     "native tool-calling probe inconclusive: %s; will retry on the next request",
                     self._probe_failure_reason(cause),
                 )
@@ -266,7 +303,7 @@ class LLMClient:
             if probe_result is True:
                 self._native_probe_ran = True
                 self._native_tool_choice_resolved = mode
-                LOGGER.info("native tool-calling probe: mode=%s", mode)
+                PROBE_LOGGER.info("native tool-calling probe: mode=%s", mode)
                 return mode
             if isinstance(probe_result, Exception):
                 last_client_error = probe_result
@@ -278,7 +315,7 @@ class LLMClient:
         self._native_probe_ran = True
         self._native_tool_choice_resolved = None
         if self.native_fallback_to_prompt:
-            LOGGER.warning(
+            PROBE_LOGGER.warning(
                 "native tool-calling probe: mode=prompt, falling back to schema-in-prompt: %s",
                 last_reason,
             )
