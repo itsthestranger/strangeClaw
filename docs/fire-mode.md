@@ -203,13 +203,13 @@ after changes to:
 - Guest Python dependencies.
 - Built-in skills under `skills/`.
 
-The image now also installs `git` and `python3-pytest` in the guest rootfs.
-These are for the model's own work inside the sandbox, not for the agent
-runtime: `checkpoint-and-resume` patches work out with `git`, and
-`code-project`'s test runner falls back to `python3 -m pytest` when a project
-has no other configured runner. A rootfs built before this milestone (K2) does
-not have either binary and must be rebuilt, since guest code and the bundled
-skills both changed.
+The image now also installs `git` in the guest rootfs and `pytest` into the
+guest's agent venv. These are for the model's own work inside the sandbox, not
+for the agent runtime: `checkpoint-and-resume` patches work out with `git`, and
+the venv is first on the model's `PATH`, so `pytest` and `python3 -m pytest`
+both work for `code-project`'s test runner. A rootfs built before this
+milestone (K2) does not have either and must be rebuilt, since guest code and
+the bundled skills both changed.
 
 ## Common Failures
 

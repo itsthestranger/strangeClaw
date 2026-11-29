@@ -14,7 +14,6 @@ RUN apt-get update \
       git \
       gnupg \
       iproute2 \
-      python3-pytest \
       software-properties-common \
       tini \
       tzdata \
@@ -42,12 +41,13 @@ COPY firecracker/rootfs/entrypoint.sh /tmp/entrypoint.sh
 
 # Guest runtime dependencies are intentionally minimal. HTTP and LLM calls run
 # through host services, so no HTTP client, LiteLLM, or provider SDK is installed
-# in the guest venv. `git` and `python3-pytest` above are for the model's own
-# work, not the agent: checkpoint-and-resume patches out with git, and
-# code-project's run_tests.sh falls back to `python3 -m pytest`.
+# in the guest venv. `git` above is for the model's own work, not the agent:
+# checkpoint-and-resume patches out with it. pytest is in the agent venv because
+# entrypoint.sh puts that venv first on the model's PATH, so it is the `pytest`
+# and `python3` that the model's commands (code-project's run_tests.sh) find.
 RUN python3.11 -m venv /opt/strangeclaw/.venv \
     && /opt/strangeclaw/.venv/bin/pip install --upgrade pip \
-    && /opt/strangeclaw/.venv/bin/pip install --no-cache-dir 'PyYAML>=6.0.1' \
+    && /opt/strangeclaw/.venv/bin/pip install --no-cache-dir 'PyYAML>=6.0.1' 'pytest>=8.0.0' \
     && install -m 0755 /tmp/entrypoint.sh /sbin/entrypoint.sh \
     && ln -sf /usr/bin/tini /sbin/tini \
     && rm -f /sbin/init \
