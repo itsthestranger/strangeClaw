@@ -279,6 +279,13 @@ Pre-1.0 semantic versioning: minor versions may add features.
   logged `rss=n/a` on every iteration, and a `shell_start` session with
   `tty: true` could not get a pseudo-terminal. Each mount is skipped when the
   filesystem is already in place, and a failed mount stops the boot.
+- The Fire guest links `/dev/fd` and `/dev/std{in,out,err}` into `/proc/self/fd`
+  and mounts a tmpfs at `/dev/shm` at boot. Its `/dev` is a bare devtmpfs with
+  none of these, so bash process substitution (`cat <(cmd)`) failed with "No
+  such file or directory" and Python's `multiprocessing.Lock()` raised
+  FileNotFoundError. The tmpfs is capped at 25% of guest RAM, anything already
+  at a link path or an existing `/dev/shm` mount is left alone, and a failure
+  stops the boot.
 
 ## [0.3.0] - 2026-09-07
 
