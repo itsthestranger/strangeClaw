@@ -1,6 +1,6 @@
 #!/bin/sh
 # Fire guest bootstrap:
-# - mounts /proc and /dev/pts
+# - mounts /proc and /dev/pts, links /dev/fd and /dev/std*, mounts tmpfs at /dev/shm
 # - validates vsock device
 # - fetches MMDS V2 token + metadata
 # - applies guest network config
@@ -86,7 +86,38 @@ mount_kernel_filesystems() {
   fi
 }
 
+# Create symlink $2 -> $1 unless $2 already exists or is a symlink (dangling
+# included); never `ln -sf` here, which would drop a link inside a directory.
+link_unless_present() {
+  if [ ! -e "$2" ] && [ ! -L "$2" ]; then
+    ln -s "$1" "$2" || fatal "Could not link $2 to $1"
+  fi
+}
+
+# A bare devtmpfs has no /dev/fd, /dev/stdin, /dev/stdout or /dev/stderr and no
+# tmpfs at /dev/shm (udev or a container runtime normally provides them). Without
+# the links, bash process substitution (`cat <(cmd)`) fails on /dev/fd/N; without
+# /dev/shm, Python's multiprocessing locks fail on sem_open. Existing links and an
+# existing tmpfs are left alone, so a second run is harmless. The tmpfs is capped
+# at 25% of guest RAM so a runaway writer cannot take all of it. A failure here
+# means a broken image, so it stops the boot like the mounts above. The tmpfs is
+# tested with mountpoint because `stat -f` reports devtmpfs as tmpfs too.
+populate_dev() {
+  link_unless_present /proc/self/fd /dev/fd
+  link_unless_present /proc/self/fd/0 /dev/stdin
+  link_unless_present /proc/self/fd/1 /dev/stdout
+  link_unless_present /proc/self/fd/2 /dev/stderr
+
+  mkdir -p /dev/shm
+  if ! mountpoint -q /dev/shm; then
+    log "Mounting tmpfs at /dev/shm"
+    mount -t tmpfs -o nosuid,nodev,mode=1777,size=25% tmpfs /dev/shm || \
+      fatal "Could not mount tmpfs at /dev/shm"
+  fi
+}
+
 mount_kernel_filesystems
+populate_dev
 
 if [ ! -e /dev/vsock ]; then
   fatal "/dev/vsock not found — guest kernel must have CONFIG_VIRTIO_VSOCKETS=y (built-in)"
