@@ -12,7 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from fnmatch import fnmatch
 from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qsl, urlencode, urljoin, urlparse, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
 
 import requests
 from requests import PreparedRequest
@@ -41,6 +41,14 @@ _DEFAULT_DENIED_HOSTS: tuple[str, ...] = (
     "localhost",
     "169.254.169.254",
 )
+# Path shapes a policy-validated request may not use (K3.10). A `.` or `..`
+# segment, judged after percent-decoding the segment, is removed by
+# `requests` before sending (or, as `%2e%2e`, by the server), so it can move a
+# request outside the `allowed_paths` glob it matched. Servers disagree on
+# whether `%2F`, `%5C` and `\` separate segments, so a glob cannot say which
+# resource they name. No documented github or notion request needs either.
+_DOT_SEGMENTS = frozenset({".", ".."})
+_AMBIGUOUS_SEPARATOR_PATTERN = re.compile(r"%2f|%5c|\\", re.IGNORECASE)
 _Handler = Callable[[dict[str, Any]], dict[str, Any]]
 
 # `web_search` fan-out limits. The guest validates these too, but the broker is
@@ -82,6 +90,33 @@ class SsrfDecision:
 
     result: PolicyResult
     pinned_ip: str | None
+
+
+def _path_shape_problem(path: str) -> str | None:
+    """Why ``path`` cannot be checked against ``allowed_paths``, or ``None`` if it can.
+
+    Refused: any segment that is ``.`` or ``..`` once that segment is
+    percent-decoded (so ``%2e%2e``, ``.%2E`` and a lone ``%2e`` count, while a
+    dot inside a segment, as in ``a.b``, ``c..d`` or ``.hidden``, does not),
+    and an encoded slash, an encoded backslash or a literal backslash anywhere.
+    """
+    if any(unquote(segment) in _DOT_SEGMENTS for segment in path.split("/")):
+        return "contains a dot segment ('.' or '..', literal or percent-encoded)"
+    if _AMBIGUOUS_SEPARATOR_PATTERN.search(path):
+        return "contains an encoded slash or a backslash (%2F, %5C or \\)"
+    return None
+
+
+def _wire_path(method: str, url: str) -> str:
+    """The path ``requests`` will send for ``url``, which is the one the server acts on.
+
+    Prepares the request the way ``Session.request`` does in ``_execute``
+    (the same URL parsing, dot-segment removal and re-quoting), but without
+    a session: no connection is opened, no name is resolved, and no proxy or
+    netrc setting is read. Raises whatever preparation raises.
+    """
+    prepared = requests.Request(method=method, url=url).prepare()
+    return urlsplit(prepared.url or "").path or "/"
 
 
 @dataclass(frozen=True)
@@ -473,13 +508,52 @@ class RequestBroker:
                 reason=f"host {host} not in allowed_hosts for integration '{integration}'",
             )
 
+        # The path is checked in two forms and both must pass (K3.10). The raw
+        # path is what the model wrote and what the policy author wrote
+        # `allowed_paths` against. The wire path is what `requests` actually
+        # sends (dot segments removed, characters re-quoted), which is what the
+        # server acts on. Checking only the raw form let `/repos/../orgs/x`
+        # match `/repos/*` and go out as `/orgs/x`; checking only the wire form
+        # would accept spellings the policy never named. Dot segments and
+        # ambiguous separators are refused in either form before any glob is
+        # tried.
         path = parsed.path or "/"
+        problem = _path_shape_problem(path)
+        if problem is not None:
+            return PolicyResult(
+                allowed=False,
+                reason=f"path {path} {problem} for integration '{integration}'",
+            )
         if not any(fnmatch(path, pattern) for pattern in policy.allowed_paths):
             return PolicyResult(
                 allowed=False,
                 reason=(
                     f"path {path} not matched by allowed_paths {list(policy.allowed_paths)} "
                     f"for integration '{integration}'"
+                ),
+            )
+        try:
+            wire_path = _wire_path(method_upper, url)
+        except Exception as exc:  # noqa: BLE001 - fail closed: what would be sent is unknown
+            return PolicyResult(
+                allowed=False,
+                reason=(
+                    f"URL cannot be prepared for sending ({type(exc).__name__}) "
+                    f"for integration '{integration}'"
+                ),
+            )
+        problem = _path_shape_problem(wire_path)
+        if problem is not None:
+            return PolicyResult(
+                allowed=False,
+                reason=f"path {wire_path} as sent {problem} for integration '{integration}'",
+            )
+        if not any(fnmatch(wire_path, pattern) for pattern in policy.allowed_paths):
+            return PolicyResult(
+                allowed=False,
+                reason=(
+                    f"path {wire_path} as sent not matched by allowed_paths "
+                    f"{list(policy.allowed_paths)} for integration '{integration}'"
                 ),
             )
 
