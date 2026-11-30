@@ -2,6 +2,51 @@
 
 Pre-1.0 semantic versioning: minor versions may add features.
 
+## [0.4.1] - 2026-11-30
+
+### Fixed
+- Broker path checks now see the path as it is sent. A named integration's
+  `allowed_paths` could be escaped with dot segments:
+  `GET https://api.github.com/repos/../orgs/acme/members` matched `/repos/*`
+  and was sent as `/orgs/acme/members` with the GitHub token, and the same held
+  for `%2e%2e` and for redirect hops. Policy-validated requests must now match
+  `allowed_paths` both as written and as `requests` will send them, and a path
+  with a dot segment (`.` or `..`, literal or percent-encoded), an encoded slash
+  or backslash (`%2F`, `%5C`) or a literal backslash is refused on the initial
+  request and every redirect hop. `web_fetch`, which carries no credential, is
+  unchanged. Security fix; affects 0.4.0 and earlier.
+- Broker host, port and userinfo checks now see the URL as it is sent. The
+  broker read a URL's scheme, host and port with `urlparse`, but `requests`
+  parses the authority differently: `https://evil.example\@api.github.com/...`
+  passed `allowed_hosts: ["api.github.com"]` and was sent to `evil.example`
+  with the credential, `https://api.github.com:8443/` carried the credential to
+  any port, `user:password@` in a URL made `requests` replace the injected
+  `Authorization` with a Basic header of the model's choosing, and
+  `allowed_hosts` and the SSRF check compared an internationalised host in
+  Unicode while `requests` sent its `xn--` form. The scheme, host and port are
+  now read from the URL `requests` prepares, a URL that Python's parser reads
+  differently is refused, and userinfo is refused for named integrations,
+  public `http_request` and `web_fetch`, on the initial request and every
+  redirect hop. Hosts compare lower-cased in IDNA form, the pinned connection on
+  the public paths refuses any other scheme, host or port, a URL `requests`
+  would pass through unprepared is refused, and denials echo the URL with its
+  userinfo redacted, or a placeholder when the URL cannot be read as sent. An
+  unusable `denied_hosts` entry is dropped with a warning and the rest of the
+  list kept. Security fix; affects 0.4.0 and earlier.
+
+### Changed
+- **Upgrade note:** a bare `allowed_hosts` entry now allows only the scheme's
+  default port (443 for https, 80 for http). Name another port with
+  `host:port`, or allow any with `host:*` (IPv6: `[::1]:8080`, `[::1]:*`). An
+  integration that talks to a service on another port stops working until its
+  entry names the port: a local SearXNG at `http://localhost:8080/search` needs
+  `allowed_hosts: ["localhost:8080"]` under `credentials._web_search`, and the
+  host logs a warning at startup naming the entry to add whenever
+  `web_search.endpoint` lies outside that policy. A malformed entry skips its
+  integration with a warning naming it. Public requests and `web_fetch` still
+  reach any port. The minimum `requests` is now 2.32.0, and `idna` is a
+  declared dependency.
+
 ## [0.4.0] - 2026-11-29
 
 ### Added
