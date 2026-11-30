@@ -389,7 +389,25 @@ web_search:
 
 For unauthenticated local SearXNG, keep a `_web_search` entry so the broker has
 an explicit host/path policy. Use a non-secret placeholder token such as
-`unused-local-searxng-token`.
+`unused-local-searxng-token`. The entry must name the endpoint's port, because
+a bare host allows only the scheme's default port (see
+[`allowed_hosts`](#secrets) below):
+
+```yaml
+credentials:
+  _web_search:
+    auth_type: header
+    header_name: X-Subscription-Token
+    token: "unused-local-searxng-token"
+    allowed_hosts: ["localhost:8080"]
+    allowed_methods: [GET]
+    allowed_paths: ["/*"]
+    allowed_schemes: [http]
+```
+
+If `web_search.endpoint` names a scheme, host or port the `_web_search` policy
+would refuse, the host logs a warning at startup naming the entry to add, for
+example `add "localhost:8080" to allowed_hosts`.
 
 SearXNG must allow JSON output:
 
@@ -502,7 +520,12 @@ broker:
 `denied_hosts` is a list of case-insensitive `fnmatch` globs matched against the
 URL's hostname **before** DNS resolution is attempted, so a denied name never
 gets a DNS answer that could point at internal infrastructure. It is checked on
-the initial request and again on every redirect hop.
+the initial request and again on every redirect hop. The hostname matched,
+resolved and pinned is the one `requests` sends (internationalised names in
+their `xn--` form, and a Unicode pattern is converted to match); a URL whose
+host Python's parser reads differently, or that carries userinfo, is refused.
+Public requests and `web_fetch` carry no credential, so unlike a named
+integration they may reach any port.
 
 Setting `denied_hosts` **replaces** the default list shown above; it does not
 extend it. Omit the key to keep the default. A value that is not a non-empty
@@ -533,6 +556,41 @@ Common entries:
 
 Policy fields in `secrets.yaml` are the authorization boundary. Keep
 `allowed_hosts`, `allowed_methods`, and `allowed_paths` narrow.
+
+`allowed_hosts` entries take one of these forms:
+
+| Entry | Allows |
+|---|---|
+| `api.example.com` | that host on the scheme's default port only (443 for https, 80 for http) |
+| `api.example.com:8443` | that host on port 8443 only |
+| `api.example.com:*` | that host on any port |
+| `[::1]`, `[::1]:8080`, `[::1]:*` | an IPv6 literal, with the same three port forms |
+
+The host part is a case-insensitive `fnmatch` glob (`*.example.com:8443`).
+Because it is `fnmatch`, `*` also matches dots: `10.0.0.*` matches
+`10.0.0.evil.example`, and `api.github.*` matches any domain that begins with
+`api.github.`, so anchor a pattern on the right, as in `*.example.com`. An
+unbracketed entry with more than one colon is read as an IPv6 literal with no
+port. A port is a number from 1 to 65535. An explicit default port in a URL
+(`https://api.example.com:443/`) matches a bare entry. Internationalised
+hostnames may be written in Unicode or in their `xn--` form; they are compared
+in the `xn--` form `requests` sends, so a non-ASCII label cannot also hold a
+glob character. A malformed entry makes its integration unusable: it is
+skipped at startup with a warning naming the entry.
+
+The broker judges the scheme, host and port from the URL as `requests` will
+send it and refuses a URL that Python's own URL parser reads differently, so a
+backslash or other trick in the authority cannot send the credential to a
+host the policy did not name. A URL with userinfo (`user:password@`,
+`user@`, `:password@`) is always refused, for named integrations and public
+requests alike, because `requests` would otherwise replace the injected
+credential with the URL's own; the denial echoes the URL with its userinfo
+redacted, or a fixed placeholder when the URL cannot be read well enough to
+find where the userinfo ends.
+A request must match `allowed_paths` both as written and as it will be sent,
+and a path with a `.` or `..` segment (literal or percent-encoded), an encoded
+slash or backslash (`%2F`, `%5C`) or a literal backslash is refused, so a glob
+such as `/repos/*` cannot be escaped with `/repos/../`.
 
 ## Skills
 
