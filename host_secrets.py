@@ -83,6 +83,17 @@ def _normalize_record(record: Any) -> tuple[dict[str, Any], str | None]:
     allowed_hosts = _validate_non_empty_string_list(record.get("allowed_hosts"), "allowed_hosts")
     if isinstance(allowed_hosts, str):
         return {}, allowed_hosts
+    # Imported here: sandbox.broker imports this module. Each entry is
+    # normalised (lower-cased, IDNA-encoded, IPv6 compressed); a malformed one
+    # skips the integration with a message naming it.
+    from sandbox.broker import HostRule
+
+    normalized_hosts: list[str] = []
+    for entry in allowed_hosts:
+        try:
+            normalized_hosts.append(str(HostRule.parse(entry)))
+        except ValueError as exc:
+            return {}, str(exc)
 
     allowed_methods_any = record.get("allowed_methods", ["GET"])
     allowed_methods = _validate_non_empty_string_list(allowed_methods_any, "allowed_methods")
@@ -140,7 +151,7 @@ def _normalize_record(record: Any) -> tuple[dict[str, Any], str | None]:
     normalized: dict[str, Any] = {
         "auth_type": normalized_auth_type,
         "token": token,
-        "allowed_hosts": allowed_hosts,
+        "allowed_hosts": normalized_hosts,
         "allowed_methods": normalized_methods,
         "allowed_paths": allowed_paths,
         "allowed_schemes": normalized_schemes,

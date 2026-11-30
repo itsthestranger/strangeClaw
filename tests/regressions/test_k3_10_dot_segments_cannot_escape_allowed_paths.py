@@ -45,7 +45,7 @@ import pytest
 import requests
 
 import sandbox.broker as broker_module
-from sandbox.broker import Policy, RequestBroker
+from sandbox.broker import Policy, RequestBroker, UrlAuthority
 from tests.broker_helpers import _broker_config, _credentials, _mapped_dns
 
 _GITHUB_TOKEN = "github-secret-token"
@@ -171,6 +171,13 @@ def network(monkeypatch: pytest.MonkeyPatch, events: list[str]) -> _FakeNetwork:
     return fake
 
 
+def _urlparse_reading(url: str, method: str = "GET") -> UrlAuthority:
+    """Where the broker thought a URL went before K3.11: `urlparse` alone."""
+    _ = method
+    parsed = urlsplit(url)
+    return UrlAuthority(scheme=parsed.scheme, host=parsed.hostname or "", port=443)
+
+
 def _assert_refused(
     result: dict[str, Any],
     reason: str,
@@ -282,11 +289,14 @@ def test_a_backslash_in_the_authority_cannot_move_the_credential_to_another_host
 ) -> None:
     # `urlparse` reads the host as api.github.com; `requests` connects to
     # evil.example and sends `/%5C@api.github.com/repos/o/r`. Only the path
-    # as sent shows the backslash, so only that check catches it.
+    # as sent shows the backslash, so only that check catches it. Since K3.11
+    # the as-sent host check refuses this URL first, so it is replaced here by
+    # the `urlparse` reading it superseded: the path check must hold alone.
     url = "https://evil.example\\@api.github.com/repos/o/r"
     assert urlsplit(url).hostname == "api.github.com"
     prepared = urlsplit(requests.Request("GET", url).prepare().url)
     assert (prepared.hostname, prepared.path) == ("evil.example", "/%5C@api.github.com/repos/o/r")
+    monkeypatch.setattr(broker_module, "_url_authority", _urlparse_reading)
     broker = _broker()
     injected = _record_inject(broker, monkeypatch, events)
 

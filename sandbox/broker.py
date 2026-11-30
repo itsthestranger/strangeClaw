@@ -8,12 +8,24 @@ import logging
 import re
 import socket
 import time
+import unicodedata
 from collections.abc import Callable
-from dataclasses import dataclass
-from fnmatch import fnmatch
-from typing import TYPE_CHECKING, Any
-from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlsplit, urlunsplit
+from dataclasses import dataclass, field
+from fnmatch import fnmatch, fnmatchcase
+from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import (
+    ParseResult,
+    SplitResult,
+    parse_qsl,
+    unquote,
+    urlencode,
+    urljoin,
+    urlparse,
+    urlsplit,
+    urlunsplit,
+)
 
+import idna
 import requests
 from requests import PreparedRequest
 from requests.adapters import HTTPAdapter
@@ -49,6 +61,34 @@ _DEFAULT_DENIED_HOSTS: tuple[str, ...] = (
 # resource they name. No documented github or notion request needs either.
 _DOT_SEGMENTS = frozenset({".", ".."})
 _AMBIGUOUS_SEPARATOR_PATTERN = re.compile(r"%2f|%5c|\\", re.IGNORECASE)
+# `allowed_hosts` entries (K3.11). The host part is an fnmatch glob over
+# lower-case ASCII (non-ASCII labels are IDNA-encoded at load), so it may hold
+# only hostname characters and the glob characters; a port is 1-65535 or `*`.
+_HOST_GLOB_CHARS = frozenset("*?[]")
+_HOST_PATTERN = re.compile(r"[a-z0-9._*?\[\]!-]+")
+_PORT_PATTERN = re.compile(r"[1-9][0-9]{0,4}")
+# `scheme://` and the authority after it, as `urlsplit` reads a netloc. Used
+# only to redact userinfo out of URLs the broker echoes, after the same
+# clean-up `urlsplit` applies first: leading C0 controls and spaces stripped,
+# tab, CR and LF removed anywhere.
+_AUTHORITY_PATTERN = re.compile(r"^(\s*(?:[A-Za-z][A-Za-z0-9+.-]*:)?//)([^/?#]*)")
+_URLSPLIT_LEADING_STRIP = "".join(chr(code) for code in range(0x21))
+_URLSPLIT_REMOVED = str.maketrans("", "", "\t\r\n")
+_USERINFO_MARKER = "[REDACTED]@"
+_USERINFO_REFUSED_REASON = (
+    "URL has userinfo (user:password@ before the host); credentials in a URL are refused"
+)
+_URL_NOT_PREPARED_REASON = "URL would not be prepared for sending as an http or https URL"
+# Refusals of a URL that could not be read the way it is sent. A denial for one
+# of these echoes a fixed placeholder instead of the URL whenever an at-sign is
+# left after redaction, since no reading may have found the userinfo.
+_UNREADABLE_URL_REASONS: tuple[str, ...] = (
+    _USERINFO_REFUSED_REASON,
+    _URL_NOT_PREPARED_REASON,
+    "URL cannot be ",
+    "URL authority cannot be ",
+)
+_URL_WITHHELD = "[URL withheld: it may hold userinfo]"
 _Handler = Callable[[dict[str, Any]], dict[str, Any]]
 
 # `web_search` fan-out limits. The guest validates these too, but the broker is
@@ -119,6 +159,320 @@ def _wire_path(method: str, url: str) -> str:
     return urlsplit(prepared.url or "").path or "/"
 
 
+# --- Where a request goes: scheme, host and port as sent (K3.11) -----------------
+#
+# `urlparse` and urllib3 split a URL's authority differently. urllib3 ends the
+# authority at a backslash and `urlparse` does not, so for
+# `https://evil.example\@api.github.com/` `urlparse` reads the host as
+# api.github.com and urllib3 connects to evil.example. Every check that decides
+# where a request may go therefore reads the URL `requests` prepares (what
+# urllib3 connects to) and requires the `urlparse` reading to agree with it.
+
+
+class UrlAuthorityError(ValueError):
+    """A URL whose destination cannot be judged as sent. The message never holds userinfo."""
+
+
+@dataclass(frozen=True)
+class UrlAuthority:
+    """The scheme, host and effective port a URL is sent to.
+
+    ``host`` is lower-case, IDNA-encoded (A-labels, as urllib3 sends it) and,
+    for an IPv6 literal, unbracketed and compressed. ``port`` is the explicit
+    port or the scheme's default (http 80, https 443).
+    """
+
+    scheme: str
+    host: str
+    port: int
+
+    def entry(self) -> str:
+        """The ``allowed_hosts`` entry that allows exactly this host and port."""
+        host = _as_url_host(self.host)
+        if self.port == _DEFAULT_PORT_BY_SCHEME.get(self.scheme):
+            return host
+        return f"{host}:{self.port}"
+
+    def describe(self) -> str:
+        return f"{self.scheme}://{_as_url_host(self.host)}:{self.port}"
+
+
+def _url_authority(url: str, method: str = "GET") -> UrlAuthority:
+    """Where ``url`` will be sent; raise :class:`UrlAuthorityError` if that is in doubt.
+
+    The scheme, host and effective port are read from the URL ``requests``
+    prepares (as ``_wire_path`` does, without a session: nothing is resolved or
+    opened) and again from ``urlparse(url)`` with the host IDNA-encoded the way
+    urllib3 encodes it. Refused, fail closed: a URL that cannot be prepared or
+    read, userinfo (``user:password@``, ``user@``, ``:password@`` or a bare
+    ``@``) in either reading, a URL ``requests`` passes through unprepared
+    (it does that for anything it does not take for HTTP, such as a URL behind
+    a leading control character, which ``urlsplit`` would strip), and any
+    disagreement between the two readings in scheme, host or port.
+    """
+    try:
+        prepared_url = requests.Request(method=method, url=url).prepare().url or ""
+    except Exception as exc:  # noqa: BLE001 - fail closed: what would be sent is unknown
+        raise UrlAuthorityError(
+            f"URL cannot be prepared for sending ({type(exc).__name__})"
+        ) from None
+    try:
+        sent_parts = urlsplit(prepared_url)
+        written_parts = urlparse(url)
+        if _has_userinfo(sent_parts) or _has_userinfo(written_parts):
+            raise UrlAuthorityError(_USERINFO_REFUSED_REASON)
+        sent = _authority_of(sent_parts)
+        # Only a URL `requests` actually prepared reads the same to urllib3.
+        if not prepared_url.startswith(f"{sent.scheme}://"):
+            raise UrlAuthorityError(_URL_NOT_PREPARED_REASON)
+        written = _authority_of(written_parts)
+    except UrlAuthorityError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - fail closed on anything unreadable
+        raise UrlAuthorityError(f"URL authority cannot be read ({type(exc).__name__})") from None
+    readings = (
+        ("scheme", sent.scheme, written.scheme),
+        ("host", sent.host, written.host),
+        ("port", sent.port, written.port),
+    )
+    for part, as_sent, as_written in readings:
+        if as_sent != as_written:
+            raise UrlAuthorityError(
+                f"{part} {as_sent} as sent differs from {part} {as_written} as written"
+            )
+    return sent
+
+
+def _has_userinfo(parts: SplitResult | ParseResult) -> bool:
+    """Whether a ``urlsplit``/``urlparse`` result carries userinfo, even an empty one."""
+    return "@" in parts.netloc or parts.username is not None or parts.password is not None
+
+
+def _authority_of(parts: SplitResult | ParseResult) -> UrlAuthority:
+    """The :class:`UrlAuthority` of one ``urlsplit``/``urlparse`` reading. Raises if unusable."""
+    scheme = parts.scheme.lower()
+    default_port = _DEFAULT_PORT_BY_SCHEME.get(scheme)
+    if default_port is None:
+        raise UrlAuthorityError(f"scheme {scheme or '<none>'} is not http or https")
+    hostname = parts.hostname
+    if not hostname:
+        raise UrlAuthorityError("URL has no host")
+    port = parts.port  # ValueError when it is not a number from 0 to 65535
+    return UrlAuthority(
+        scheme=scheme,
+        host=_canonical_host(hostname),
+        port=default_port if port is None else port,
+    )
+
+
+def _canonical_host(host: str) -> str:
+    """``host`` as compared: lower-case, IDNA label by label, IPv6 compressed. Raises if invalid."""
+    lowered = host.lower()
+    if ":" in lowered:
+        return ipaddress.IPv6Address(lowered).compressed
+    return ".".join(_idna_label(label) for label in lowered.split("."))
+
+
+def _idna_label(label: str) -> str:
+    """One hostname label as urllib3 sends it (``urllib3.util.url._idna_encode``)."""
+    if label.isascii():
+        return label.lower()
+    return idna.encode(label.lower(), strict=True, std3_rules=True).decode("ascii")
+
+
+def _normalize_host_glob(pattern: str) -> str:
+    """A host glob in the form ``_canonical_host`` produces; raise ``ValueError`` if impossible.
+
+    An IPv6 literal is compressed and an IPv6 glob (``fe80::*``) kept as
+    written. Otherwise each non-ASCII label is IDNA-encoded; one that also
+    holds a glob character is refused, because IDNA cannot encode a glob.
+    """
+    lowered = pattern.strip().lower()
+    if not lowered:
+        raise ValueError("host is empty")
+    if ":" in lowered:
+        try:
+            return ipaddress.IPv6Address(lowered).compressed
+        except ValueError:
+            return lowered
+    labels: list[str] = []
+    for label in lowered.split("."):
+        if not label.isascii() and _HOST_GLOB_CHARS.intersection(label):
+            raise ValueError("a non-ASCII label cannot also hold glob characters")
+        try:
+            labels.append(_idna_label(label))
+        except (idna.IDNAError, UnicodeError):
+            raise ValueError(f"label '{label}' is not a valid IDNA label") from None
+    return ".".join(labels)
+
+
+@dataclass(frozen=True)
+class HostRule:
+    """One ``allowed_hosts`` entry, normalised.
+
+    Grammar: ``host``, ``host:port``, ``host:*``, ``[v6]``, ``[v6]:port`` and
+    ``[v6]:*``. ``host`` is an fnmatch glob (``*.example.com:8443``); an
+    unbracketed entry with more than one colon is an IPv6 literal with no
+    port. ``port`` is ``None`` for a bare entry, which allows only the scheme's
+    default port (http 80, https 443, so an explicit ``:443`` on https still
+    matches), an integer from 1 to 65535, or ``"*"`` for any port. Hosts are
+    lower-cased and IDNA-encoded label by label, the form ``UrlAuthority``
+    holds.
+    """
+
+    host: str
+    port: int | Literal["*"] | None = None
+
+    @classmethod
+    def parse(cls, entry: str) -> HostRule:
+        """Parse one entry; raise ``ValueError`` naming it if it is malformed."""
+
+        def malformed(why: str) -> ValueError:
+            return ValueError(f'allowed_hosts entry "{entry}" is malformed: {why}')
+
+        if not isinstance(entry, str):
+            raise ValueError(f"allowed_hosts entry {entry!r} is malformed: it is not a string")
+        text = entry.strip().lower()
+        if not text:
+            raise malformed("it is empty")
+        if any(char.isspace() for char in text):
+            raise malformed("it holds whitespace")
+        port_text: str | None = None
+        ipv6 = False
+        if text.startswith("["):
+            host, closed, rest = text[1:].partition("]")
+            if not closed:
+                raise malformed("'[' is not closed by ']'")
+            if rest:
+                if not rest.startswith(":"):
+                    raise malformed("only ':port' or ':*' may follow ']'")
+                port_text = rest[1:]
+            ipv6 = True
+        elif text.count(":") > 1:
+            host = text
+            ipv6 = True
+        elif ":" in text:
+            host, _, port_text = text.partition(":")
+        else:
+            host = text
+        if ipv6:
+            try:
+                host = ipaddress.IPv6Address(host).compressed
+            except ValueError:
+                raise malformed("the host is not an IPv6 address") from None
+        else:
+            try:
+                host = _normalize_host_glob(host)
+            except ValueError as exc:
+                raise malformed(str(exc)) from None
+            if not _HOST_PATTERN.fullmatch(host):
+                raise malformed(
+                    "the host may hold only letters, digits, '.', '-', '_' and the glob "
+                    "characters * ? [ ] !"
+                )
+        port: int | Literal["*"] | None = None
+        if port_text is not None:
+            if port_text == "*":
+                port = "*"
+            elif _PORT_PATTERN.fullmatch(port_text) and int(port_text) <= 65535:
+                port = int(port_text)
+            else:
+                raise malformed("the port must be a number from 1 to 65535, or *")
+        return cls(host=host, port=port)
+
+    def matches_host(self, host: str) -> bool:
+        return fnmatchcase(host, self.host)
+
+    def allows_port(self, scheme: str, port: int) -> bool:
+        if self.port == "*":
+            return True
+        if self.port is None:
+            return port == _DEFAULT_PORT_BY_SCHEME.get(scheme)
+        return port == self.port
+
+    def allows(self, authority: UrlAuthority) -> bool:
+        return self.matches_host(authority.host) and self.allows_port(
+            authority.scheme, authority.port
+        )
+
+    def __str__(self) -> str:
+        host = _as_url_host(self.host)
+        return host if self.port is None else f"{host}:{self.port}"
+
+
+def _authority_problem(policy: Policy, authority: UrlAuthority) -> str | None:
+    """Why ``policy`` refuses to send to ``authority``, or ``None`` if it allows it."""
+    integration = policy.name
+    if authority.scheme not in policy.allowed_schemes:
+        return (
+            f"scheme {authority.scheme} not in allowed_schemes "
+            f"{list(policy.allowed_schemes)} for integration '{integration}'"
+        )
+    host_rules = [rule for rule in policy.host_rules if rule.matches_host(authority.host)]
+    if not host_rules:
+        return f"host {authority.host} not in allowed_hosts for integration '{integration}'"
+    if not any(rule.allows_port(authority.scheme, authority.port) for rule in host_rules):
+        return (
+            f"port {authority.port} not allowed for host {authority.host} in integration "
+            f"'{integration}'; add \"{authority.entry()}\" to allowed_hosts"
+        )
+    return None
+
+
+def _redact_userinfo(url: str) -> str:
+    """``url`` with any userinfo replaced by ``[REDACTED]``, so a password is never echoed.
+
+    The URL is first cleaned up the way ``urlsplit`` cleans it (leading C0
+    controls and spaces stripped, tab, CR and LF removed), so a spelling such
+    as ``ht\\ttps://user:pw@host`` is redacted as the URL it reads as. Then
+    everything in the authority up to its last ``@`` goes, and a character
+    that NFKC-normalises to ``@`` (``＠``, ``﹫``) counts as one: ``urlparse``
+    refuses those, so the URL is denied, and the denial still echoes it. A URL
+    with no userinfo is returned exactly as given.
+    """
+    return _redacted(url)[0]
+
+
+def _redacted(url: str) -> tuple[str, str]:
+    """``(redacted, residue)``: ``url`` redacted, and the same with the marker taken out.
+
+    The residue is what is left of the URL once the userinfo is gone; an
+    at-sign still in it is one no reading placed in the userinfo.
+    """
+    cleaned = url.lstrip(_URLSPLIT_LEADING_STRIP).translate(_URLSPLIT_REMOVED)
+    match = _AUTHORITY_PATTERN.match(cleaned)
+    if match is None:
+        return url, url
+    authority = match.group(2)
+    last_at = max(
+        (index for index, char in enumerate(authority) if _is_at_sign(char)),
+        default=-1,
+    )
+    if last_at < 0:
+        return url, url
+    head = match.group(1)
+    tail = f"{authority[last_at + 1 :]}{cleaned[match.end() :]}"
+    return f"{head}{_USERINFO_MARKER}{tail}", f"{head}{tail}"
+
+
+def _echoable_url(url: str, reason: str) -> str:
+    """The form of ``url`` a denial or log line may show, given why it was refused.
+
+    Always redacted. When the refusal is that the URL could not be read as
+    sent (userinfo, unpreparable, unreadable) and an at-sign survives the
+    redaction, no reading was sure where the userinfo ended, so a fixed
+    placeholder is shown instead.
+    """
+    redacted, residue = _redacted(url)
+    if reason.startswith(_UNREADABLE_URL_REASONS) and any(_is_at_sign(c) for c in residue):
+        return _URL_WITHHELD
+    return redacted
+
+
+def _is_at_sign(char: str) -> bool:
+    return char == "@" or (not char.isascii() and unicodedata.normalize("NFKC", char) == "@")
+
+
 @dataclass(frozen=True)
 class Policy:
     """Normalized broker policy record used by all security-sensitive paths."""
@@ -136,6 +490,13 @@ class Policy:
     max_response_bytes: int
     rate_limit_requests: int | None
     rate_limit_period_seconds: float | None
+    # `allowed_hosts` parsed (K3.11). Built here, so no Policy exists with an
+    # entry that did not parse: a malformed one raises ValueError naming it.
+    host_rules: tuple[HostRule, ...] = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        rules = tuple(HostRule.parse(entry) for entry in self.allowed_hosts)
+        object.__setattr__(self, "host_rules", rules)
 
     @classmethod
     def from_record(cls, name: str, record: dict[str, Any]) -> Policy:
@@ -213,6 +574,10 @@ class Policy:
         )
 
 
+class PinnedHostMismatch(requests.RequestException):
+    """A pinned connection was asked for a scheme, host or port other than the one it validated."""
+
+
 class _PinnedHostAdapter(HTTPAdapter):
     """Transport adapter that connects to one pre-validated IP address.
 
@@ -224,10 +589,15 @@ class _PinnedHostAdapter(HTTPAdapter):
     address that was actually validated, while everything else stays name-based:
 
     * the request URL that ``requests`` prepares and logs is untouched;
-    * the ``Host`` header is set from the original URL's authority;
+    * the ``Host`` header is set from the URL's authority as sent;
     * for HTTPS, SNI (``server_hostname``) and certificate hostname
-      verification (``assert_hostname``) both use the original hostname, so
-      certificate validation is unchanged and still fails on a mismatch.
+      verification (``assert_hostname``) both use the hostname as sent
+      (lower-case, IDNA-encoded), so certificate validation is unchanged and
+      still fails on a mismatch.
+
+    The pin holds for one scheme, host and port only (K3.11): asked to connect
+    for a request whose URL, as sent, names anything else (or carries
+    userinfo), it raises :class:`PinnedHostMismatch` and opens nothing.
     """
 
     def __init__(self, *, hostname: str, pinned_ip: str, port: int, scheme: str) -> None:
@@ -237,6 +607,9 @@ class _PinnedHostAdapter(HTTPAdapter):
         self.scheme = scheme
         self.connect_host = _as_url_host(pinned_ip)
         self.host_header = _host_header(hostname, port, scheme)
+        self._pinned = UrlAuthority(
+            scheme=scheme.lower(), host=_canonical_host(hostname), port=port
+        )
         super().__init__()
 
     def add_headers(self, request: PreparedRequest, **kwargs: Any) -> None:
@@ -252,9 +625,9 @@ class _PinnedHostAdapter(HTTPAdapter):
     ) -> HTTPConnectionPool:
         if proxies and requests.utils.select_proxy(request.url or "", proxies) is not None:
             raise RuntimeError("cannot pin a connection that is routed through a proxy")
-        host_params, pool_kwargs = self.build_connection_pool_key_attributes(request, verify, cert)
-        scheme = str(host_params.get("scheme") or self.scheme).lower()
-        return self._connection_from_pin(scheme, _to_int(host_params.get("port")), pool_kwargs)
+        self._check_target(request.url or "")
+        _, pool_kwargs = self.build_connection_pool_key_attributes(request, verify, cert)
+        return self._connection_from_pin(self._pinned.scheme, self.port, pool_kwargs)
 
     def get_connection(
         self,
@@ -265,8 +638,27 @@ class _PinnedHostAdapter(HTTPAdapter):
         # both adapter APIs rather than silently falling back to a name lookup.
         if proxies and requests.utils.select_proxy(url, proxies) is not None:
             raise RuntimeError("cannot pin a connection that is routed through a proxy")
-        split = urlsplit(url)
-        return self._connection_from_pin(split.scheme.lower(), split.port, {})
+        self._check_target(url)
+        return self._connection_from_pin(self._pinned.scheme, self.port, {})
+
+    def _check_target(self, url: str) -> None:
+        """Refuse unless ``url`` (already prepared) is for the pinned scheme, host and port."""
+        try:
+            parts = urlsplit(url)
+            userinfo = _has_userinfo(parts)
+            target = _authority_of(parts)
+        except Exception as exc:  # noqa: BLE001 - fail closed: never connect for an unread URL
+            raise PinnedHostMismatch(
+                f"refusing a pinned connection: the request URL cannot be read "
+                f"({type(exc).__name__})"
+            ) from None
+        if userinfo:
+            raise PinnedHostMismatch("refusing a pinned connection: the request URL has userinfo")
+        if target != self._pinned:
+            raise PinnedHostMismatch(
+                f"refusing a pinned connection: the request is for {target.describe()} "
+                f"but the connection was validated for {self._pinned.describe()}"
+            )
 
     def _connection_from_pin(
         self,
@@ -308,21 +700,18 @@ def _mount_pinned_adapter(session: requests.Session, url: str, pinned_ip: str) -
     """Mount a :class:`_PinnedHostAdapter` for ``url``'s scheme on ``session``.
 
     Raises on any malformed input; the caller turns that into a denial rather
-    than letting an unpinned connection proceed.
+    than letting an unpinned connection proceed. The scheme, host and port come
+    from ``_url_authority``, the same as-sent reading the SSRF check used, so a
+    URL the two parsers read differently is refused here too (K3.11).
     """
-    split = urlsplit(url)
-    scheme = split.scheme.lower()
-    hostname = split.hostname
-    if scheme not in _PUBLIC_ALLOWED_SCHEMES or not hostname:
-        raise ValueError(f"cannot pin a connection for URL '{url}'")
-    port = split.port or _DEFAULT_PORT_BY_SCHEME[scheme]
+    authority = _url_authority(url)
     adapter = _PinnedHostAdapter(
-        hostname=hostname,
+        hostname=authority.host,
         pinned_ip=pinned_ip,
-        port=port,
-        scheme=scheme,
+        port=authority.port,
+        scheme=authority.scheme,
     )
-    session.mount(f"{scheme}://", adapter)
+    session.mount(f"{authority.scheme}://", adapter)
 
 
 class _TokenBucket:
@@ -439,6 +828,43 @@ class RequestBroker:
                 normalized.rate_limit_requests,
                 normalized.rate_limit_period_seconds,
             )
+        self._warn_if_web_search_endpoint_refused()
+
+    def _warn_if_web_search_endpoint_refused(self) -> None:
+        """Warn at startup when ``web_search.endpoint`` lies outside the ``_web_search`` policy.
+
+        Judges only what an ``allowed_hosts`` or ``allowed_schemes`` edit fixes
+        (scheme, host and port, as sent) and names the entry to add, so an
+        endpoint on a non-default port (a local SearXNG on 8080, say) is
+        caught before the first search is refused. The path is left to the
+        request-time check.
+        """
+        endpoint = self._web_search_endpoint()
+        policy = self._policies.get("_web_search")
+        if not endpoint or policy is None:
+            return
+        shown = _redact_userinfo(endpoint)
+        try:
+            authority = _url_authority(endpoint)
+        except UrlAuthorityError as exc:
+            LOGGER.warning(
+                "web_search.endpoint %s cannot be used (%s); every web_search will be refused",
+                _echoable_url(endpoint, str(exc)),
+                exc,
+            )
+            return
+        fixes: list[str] = []
+        if authority.scheme not in policy.allowed_schemes:
+            fixes.append(f'add "{authority.scheme}" to allowed_schemes')
+        if not any(rule.allows(authority) for rule in policy.host_rules):
+            fixes.append(f'add "{authority.entry()}" to allowed_hosts')
+        if fixes:
+            LOGGER.warning(
+                "web_search.endpoint %s is refused by the _web_search policy in secrets.yaml; "
+                "%s under credentials._web_search",
+                shown,
+                " and ".join(fixes),
+            )
 
     def handle(self, payload: dict[str, Any]) -> dict[str, Any]:
         action_raw = payload.get("action")
@@ -481,7 +907,14 @@ class RequestBroker:
     ) -> PolicyResult:
         integration = policy.name
         method_upper = method.upper()
-        parsed = urlparse(url)
+        try:
+            parsed = urlparse(url)
+        except ValueError as exc:
+            # Refused with the type only: the parser's message can quote the netloc.
+            return PolicyResult(
+                allowed=False,
+                reason=f"URL cannot be read ({type(exc).__name__}) for integration '{integration}'",
+            )
         scheme = parsed.scheme.lower()
         if scheme not in policy.allowed_schemes:
             return PolicyResult(
@@ -501,12 +934,19 @@ class RequestBroker:
                 ),
             )
 
-        host = parsed.hostname or ""
-        if not any(fnmatch(host, pattern) for pattern in policy.allowed_hosts):
-            return PolicyResult(
-                allowed=False,
-                reason=f"host {host} not in allowed_hosts for integration '{integration}'",
-            )
+        # Where the request goes is judged as sent (K3.11): the scheme, host and
+        # port `requests` will connect to, which the `urlparse` reading must
+        # agree with, and no userinfo (which would also make `requests` replace
+        # the injected credential with a Basic header of the model's choosing).
+        # Checked before the path, so a reason never quotes a path that one
+        # parser reads as userinfo.
+        try:
+            authority = _url_authority(url, method_upper)
+        except UrlAuthorityError as exc:
+            return PolicyResult(allowed=False, reason=f"{exc} for integration '{integration}'")
+        problem = _authority_problem(policy, authority)
+        if problem is not None:
+            return PolicyResult(allowed=False, reason=problem)
 
         # The path is checked in two forms and both must pass (K3.10). The raw
         # path is what the model wrote and what the policy author wrote
@@ -569,13 +1009,15 @@ class RequestBroker:
         return PolicyResult(allowed=True, reason=None)
 
     def _deny(self, integration: str, method: str, url: str, reason: str) -> dict[str, Any]:
+        # The URL's userinfo is redacted (or the URL withheld): the envelope
+        # reaches the journal.
         return {
             "success": False,
             "error": "policy_denied",
             "reason": reason,
             "integration": integration,
             "requested_method": method.upper(),
-            "requested_url": url,
+            "requested_url": _echoable_url(url, reason),
         }
 
     def _inject(
@@ -616,21 +1058,28 @@ class RequestBroker:
         address must then pass the address-class check; the first one that does
         is the pin. An allowed verdict always carries a pin, so the caller can
         connect to a validated address instead of re-resolving the name.
+
+        The host checked and resolved is the one ``requests`` will send to
+        (``_url_authority``: IDNA-encoded, the ``urlparse`` reading agreeing,
+        no userinfo), so a URL the two parsers read differently is refused
+        rather than checked under one reading and connected under the other.
         """
-        parsed = urlparse(url)
-        scheme = parsed.scheme.lower()
+        try:
+            scheme = urlparse(url).scheme.lower()
+        except ValueError as exc:
+            return _ssrf_denied(f"URL cannot be read ({type(exc).__name__})")
         if scheme not in _PUBLIC_ALLOWED_SCHEMES:
             label = scheme or "<none>"
             return _ssrf_denied(f"unsupported URL scheme '{label}' for public URL policy")
 
-        hostname = parsed.hostname
-        if not hostname:
-            return _ssrf_denied("DNS resolution failed for <unknown>")
+        try:
+            hostname = _url_authority(url).host
+        except UrlAuthorityError as exc:
+            return _ssrf_denied(str(exc))
 
-        host_lower = hostname.lower()
         for pattern in self._denied_hosts:
-            if fnmatch(host_lower, pattern):
-                return _ssrf_denied(f"SSRF: host '{host_lower}' matches denied pattern '{pattern}'")
+            if fnmatch(hostname, pattern):
+                return _ssrf_denied(f"SSRF: host '{hostname}' matches denied pattern '{pattern}'")
 
         try:
             infos = socket.getaddrinfo(hostname, None)
@@ -873,6 +1322,17 @@ class RequestBroker:
             }
 
         final_headers, final_url = self._inject(policy, model_headers, url)
+        injected_denial = self._injected_url_denial(
+            policy=policy,
+            integration_name=integration_name,
+            method=method,
+            url=url,
+            final_url=final_url,
+            model_headers=model_headers,
+            enforce_validation=True,
+        )
+        if injected_denial is not None:
+            return injected_denial
         # Named integrations reach only policy-allowlisted hosts and run no
         # SSRF check, so their hops stay unpinned (see docs/security-notes/K1.md).
         redirect_guard = _RedirectGuard(
@@ -930,6 +1390,17 @@ class RequestBroker:
                 return ssrf_denial
 
         final_headers, final_url = self._inject(policy, model_headers, url)
+        injected_denial = self._injected_url_denial(
+            policy=policy,
+            integration_name=integration_name,
+            method=method,
+            url=url,
+            final_url=final_url,
+            model_headers=model_headers,
+            enforce_validation=enforce_validation,
+        )
+        if injected_denial is not None:
+            return injected_denial
         redirect_guard = _RedirectGuard(
             self,
             policy=policy,
@@ -949,6 +1420,45 @@ class RequestBroker:
             decode_utf8=decode_utf8,
             pinned_ip=pinned_ip,
         )
+
+    def _injected_url_denial(
+        self,
+        *,
+        policy: Policy,
+        integration_name: str,
+        method: str,
+        url: str,
+        final_url: str,
+        model_headers: dict[str, str],
+        enforce_validation: bool,
+    ) -> dict[str, Any] | None:
+        """Refuse if ``_inject`` changed the URL into one that would not pass (K3.11).
+
+        ``_inject`` returns the URL unchanged today. Should it ever rewrite it,
+        the URL actually sent must pass the same policy check, and must keep
+        the scheme, host and port that were validated (and, on the public
+        paths, SSRF-checked and pinned).
+        """
+        if final_url == url:
+            return None
+        if enforce_validation:
+            denial = self._validate_or_deny(
+                policy=policy,
+                integration_name=integration_name,
+                method=method,
+                url=final_url,
+                model_headers=model_headers,
+            )
+            if denial is not None:
+                return denial
+        try:
+            unchanged = _url_authority(final_url, method) == _url_authority(url, method)
+        except UrlAuthorityError:
+            unchanged = False
+        if unchanged:
+            return None
+        reason = "credential injection changed the scheme, host or port of the URL; not sent"
+        return self._deny(integration_name, method, final_url, reason)
 
     def _validate_or_deny(
         self,
@@ -1151,7 +1661,10 @@ class RequestBroker:
             auth_type="none",
             token="",
             header_name="Authorization",
-            allowed_hosts=("*",),
+            # Any host on any port: these paths carry no credential and are
+            # SSRF-checked by address instead. The as-sent agreement and
+            # userinfo checks in `_validate` still apply.
+            allowed_hosts=("*:*",),
             allowed_methods=allowed_methods,
             allowed_paths=("/*",),
             allowed_schemes=("http", "https"),
@@ -1205,6 +1718,12 @@ def _denied_host_patterns(public_cfg: dict[str, Any]) -> tuple[str, ...]:
     list of non-empty strings — an empty list included — is treated as
     misconfiguration and falls back to the default list with a warning, so a
     malformed config can never widen egress.
+
+    Patterns are put in the form the checked host has (K3.11): lower-case,
+    non-ASCII labels IDNA-encoded, IPv6 literals compressed. A pattern that
+    cannot be (a non-ASCII label with a glob in it, say) is dropped with a
+    warning naming it, and the rest of the operator's list is kept; only if
+    nothing usable is left does the default list apply.
     """
     raw = public_cfg.get("denied_hosts")
     if raw is None:
@@ -1223,7 +1742,23 @@ def _denied_host_patterns(public_cfg: dict[str, Any]) -> tuple[str, ...]:
                 "non-empty strings; using the default denied-host list",
             )
             return _DEFAULT_DENIED_HOSTS
-        patterns.append(item.strip().lower())
+        try:
+            patterns.append(_normalize_host_glob(item))
+        except ValueError as exc:
+            # Dropping one entry keeps the operator's others; falling back to
+            # the default list here would drop them all.
+            LOGGER.warning(
+                "broker.public_policy.denied_hosts entry %r cannot be used (%s); "
+                "ignoring that entry",
+                item,
+                exc,
+            )
+    if not patterns:
+        LOGGER.warning(
+            "broker.public_policy.denied_hosts has no usable entry; "
+            "using the default denied-host list",
+        )
+        return _DEFAULT_DENIED_HOSTS
     return tuple(patterns)
 
 
